@@ -45,6 +45,26 @@ func ClearSearchNodes() error {
 	return db.Where("1 = 1").Delete(&model.SearchNode{}).Error
 }
 
+func CountSearchNodes() (int64, error) {
+	var count int64
+	err := db.Model(&model.SearchNode{}).Count(&count).Error
+	return count, err
+}
+
+func CountSearchNodesByPrefix(path string) (int64, error) {
+	path = utils.FixAndCleanPath(path)
+	if path == "/" {
+		return CountSearchNodes()
+	}
+	dir, name := stdpath.Dir(path), stdpath.Base(path)
+	var count int64
+	err := db.Model(&model.SearchNode{}).
+		Where(whereInParent(path)).
+		Or(fmt.Sprintf("%s = ? AND %s = ?", columnName("parent"), columnName("name")), dir, name).
+		Count(&count).Error
+	return count, err
+}
+
 func GetSearchNodesByParent(parent string) ([]model.SearchNode, error) {
 	var nodes []model.SearchNode
 	if err := db.Where(fmt.Sprintf("%s = ?",

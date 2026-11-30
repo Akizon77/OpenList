@@ -5,13 +5,56 @@ import (
 	"time"
 )
 
+const (
+	IndexStatusIdle     = "idle"
+	IndexStatusScanning = "scanning"
+	IndexStatusWriting  = "writing"
+	IndexStatusDone     = "done"
+	IndexStatusPartial  = "partial"
+	IndexStatusFailed   = "failed"
+	IndexStatusStopped  = "stopped"
+	IndexStatusPending  = "pending"
+	IndexStatusSkipped  = "skipped"
+)
+
+type StorageIndexStatus struct {
+	MountPath    string     `json:"mount_path"`
+	Driver       string     `json:"driver,omitempty"`
+	Status       string     `json:"status"`
+	ObjCount     uint64     `json:"obj_count"`
+	ScannedCount uint64     `json:"scanned_count,omitempty"`
+	ErrorCount   int        `json:"error_count,omitempty"`
+	Error        string     `json:"error,omitempty"`
+	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+	LastAttempt  *time.Time `json:"last_attempt,omitempty"`
+}
+
+type IndexErrorItem struct {
+	Storage string    `json:"storage,omitempty"`
+	Path    string    `json:"path"`
+	Error   string    `json:"error"`
+	Time    time.Time `json:"time"`
+}
+
 type IndexProgress struct {
-	ObjCount        uint64     `json:"obj_count"`
-	ScannedCount    uint64     `json:"scanned_count"`
-	IsDone          bool       `json:"is_done"`
-	LastDoneTime    *time.Time `json:"last_done_time"`
-	LastAttemptTime *time.Time `json:"last_attempt_time"`
-	Error           string     `json:"error"`
+	ObjCount        uint64               `json:"obj_count"`
+	ScannedCount    uint64               `json:"scanned_count"`
+	IsDone          bool                 `json:"is_done"`
+	Status          string               `json:"status,omitempty"`
+	Mode            string               `json:"mode,omitempty"`
+	StartedAt       *time.Time           `json:"started_at,omitempty"`
+	UpdatedAt       *time.Time           `json:"updated_at,omitempty"`
+	LastDoneTime    *time.Time           `json:"last_done_time"`
+	LastAttemptTime *time.Time           `json:"last_attempt_time"`
+	CurrentStorage  string               `json:"current_storage,omitempty"`
+	CurrentPath     string               `json:"current_path,omitempty"`
+	TotalStorages   int                  `json:"total_storages,omitempty"`
+	DoneStorages    int                  `json:"done_storages,omitempty"`
+	FailedStorages  int                  `json:"failed_storages,omitempty"`
+	ErrorCount      int                  `json:"error_count,omitempty"`
+	Error           string               `json:"error"`
+	Storages        []StorageIndexStatus `json:"storages,omitempty"`
+	Errors          []IndexErrorItem     `json:"errors,omitempty"`
 }
 
 type SearchReq struct {

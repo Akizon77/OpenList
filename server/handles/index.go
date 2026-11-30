@@ -2,7 +2,6 @@ package handles
 
 import (
 	"context"
-	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -49,35 +48,11 @@ func UpdateIndex(c *gin.Context) {
 		return
 	}
 	go func() {
-		progress, err := search.Progress()
-		if err != nil {
-			log.Errorf("get index progress error: %+v", err)
-			progress = &model.IndexProgress{}
-		}
-		err = search.BuildIndex(context.Background(), req.Paths,
+		err := search.BuildIndex(context.Background(), req.Paths,
 			conf.SlicesMap[conf.IgnorePaths], req.MaxDepth, false)
 		if err != nil {
 			log.Errorf("update index error: %+v", err)
-			now := time.Now()
-			search.WriteProgress(&model.IndexProgress{
-				ObjCount:        progress.ObjCount,
-				ScannedCount:    0,
-				IsDone:          true,
-				LastDoneTime:    progress.LastDoneTime,
-				LastAttemptTime: &now,
-				Error:           err.Error(),
-			})
-			return
 		}
-		now := time.Now()
-		search.WriteProgress(&model.IndexProgress{
-			ObjCount:        progress.ObjCount,
-			ScannedCount:    0,
-			IsDone:          true,
-			LastDoneTime:    &now,
-			LastAttemptTime: &now,
-			Error:           "",
-		})
 	}()
 	common.SuccessResp(c)
 }
@@ -105,6 +80,7 @@ func ClearIndex(c *gin.Context) {
 		ObjCount:        0,
 		ScannedCount:    0,
 		IsDone:          true,
+		Status:          model.IndexStatusIdle,
 		LastDoneTime:    nil,
 		LastAttemptTime: nil,
 		Error:           "",

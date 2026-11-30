@@ -79,7 +79,7 @@ func list(ctx context.Context, storage driver.Driver, path string, args model.Li
 		}
 		model.ExtractFolder(files, storage.GetStorage().ExtractFolder)
 
-		if !args.SkipHook {
+		if !args.SkipHook && ctx.Value(conf.SkipHookKey) == nil {
 			// call hooks
 			go func(reqPath string, files []model.Obj) {
 				HandleObjsUpdateHook(context.WithoutCancel(ctx), reqPath, files)

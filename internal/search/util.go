@@ -15,6 +15,12 @@ import (
 )
 
 func Progress() (*model.IndexProgress, error) {
+	progressMu.Lock()
+	defer progressMu.Unlock()
+	return readProgressUnlocked()
+}
+
+func readProgressUnlocked() (*model.IndexProgress, error) {
 	p := setting.GetStr(conf.IndexProgress)
 	var progress model.IndexProgress
 	err := utils.Json.UnmarshalFromString(p, &progress)
@@ -25,6 +31,12 @@ func Progress() (*model.IndexProgress, error) {
 }
 
 func WriteProgress(progress *model.IndexProgress) {
+	progressMu.Lock()
+	defer progressMu.Unlock()
+	writeProgressUnlocked(progress)
+}
+
+func writeProgressUnlocked(progress *model.IndexProgress) {
 	p, err := utils.Json.MarshalToString(progress)
 	if err != nil {
 		log.Errorf("marshal progress error: %+v", err)

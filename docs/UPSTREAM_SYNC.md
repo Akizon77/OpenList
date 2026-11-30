@@ -17,12 +17,12 @@
 | 代理请求头白名单 | `internal/net/header_allowlist.go` | `internal/model/args.go`、`internal/stream/util.go`、`server/common/proxy.go`（保持上游 `ProcessHeader` 两参数签名不变） |
 | Immich 驱动 | `drivers/immich/` | `drivers/all.go` |
 | 弹幕 | `internal/danmaku/`、`server/handles/danmaku.go` | `server/router.go`、`internal/bootstrap/data/setting.go`、`internal/conf/const.go` |
-| 固定存储遍历与索引保护 | `internal/fs/walk_storage.go`、`internal/search/build_progress.go`、`request_rate_limit.go` | `internal/search/build.go`、`util.go`、`server/handles/index.go`、`internal/model/search.go` |
+| 固定存储遍历与索引保护 | `internal/fs/walk_storage.go`、`internal/search/build_progress.go`、`request_rate_limit.go`、`internal/search/searcher/counter.go`、`internal/search/db/count.go`、`internal/search/db_non_full_text/count.go` | `internal/search/build.go`、`util.go`、`internal/db/searchnode.go`、`server/handles/index.go`、`internal/model/search.go` |
 | 索引请求限流 | `internal/net/request_rate_limit.go` | `drivers/base/client.go`、`internal/net/serve.go`、`internal/op/fs.go` |
 
 几个刻意保留的上游差异：
 
-- `internal/search/build.go` 必须等全部扫描完成且未中途停止后，才清理旧索引并批量写入；全量构建按具体存储遍历，避免同路径多存储间来回切换。清理后的批量写入仍不具备事务回滚。
+- `internal/search/build.go` 按具体存储容错遍历：目录报错后跳过并继续扫描其余目录与存储；支持按前缀删除的索引后端（DB / Meilisearch）按存储独立提交、部分失败目录按目录级增量同步并保留失败目录旧索引；Bleve 在已有旧索引且存在异常时保留旧索引。
 - Emby 列表分页继续校验 `TotalRecordCount`，避免把异常或截断的响应当成空目录。
 - Emby 播放保留原始流优先、可选转码、会话上报、字幕、STRM 与代理签名。
 - `.github/workflows/publish_emby_image.yml` 保留 fork 的前端仓库和镜像发布目标，随 `go.mod` 同步更新 Go 版本。

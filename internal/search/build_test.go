@@ -1,67 +1,517 @@
 package search
 
 import (
+	"context"
 	"errors"
+	"path"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/db"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/internal/search/searcher"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
 )
 
-func TestCompletedBuildProgressPreservesUsableIndexOnScanFailure(t *testing.T) {
-	lastDone := time.Date(2026, time.September, 8, 12, 0, 0, 0, time.Local)
-	lastAttempt := lastDone.Add(30 * time.Minute)
-	previous := &model.IndexProgress{
-		ObjCount:        42,
-		LastDoneTime:    &lastDone,
-		LastAttemptTime: &lastAttempt,
-	}
-	now := lastAttempt.Add(time.Hour)
-	progress := completedBuildProgress(previous, 0, 7, true, now, errors.New("storage unavailable"))
+type memorySearcher struct {
+	mu         sync.Mutex
+	autoUpdate bool
+	nodes      []model.SearchNode
+}
 
-	if progress.ObjCount != previous.ObjCount {
-		t.Fatalf("ObjCount = %d, want preserved count %d", progress.ObjCount, previous.ObjCount)
+func (m *memorySearcher) Config() searcher.Config {
+	return searcher.Config{Name: "memory", AutoUpdate: m.autoUpdate}
+}
+
+func (m *memorySearcher) Search(context.Context, model.SearchReq) ([]model.SearchNode, int64, error) {
+	return nil, 0, nil
+}
+
+func (m *memorySearcher) Index(_ context.Context, node model.SearchNode) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nodes = append(m.nodes, node)
+	return nil
+}
+
+func (m *memorySearcher) BatchIndex(_ context.Context, nodes []model.SearchNode) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nodes = append(m.nodes, nodes...)
+	return nil
+}
+
+func (m *memorySearcher) Get(_ context.Context, parent string) ([]model.SearchNode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	parent = utils.FixAndCleanPath(parent)
+	var out []model.SearchNode
+	for _, n := range m.nodes {
+		if n.Parent == parent {
+			out = append(out, n)
+		}
 	}
-	if progress.ScannedCount != 7 {
-		t.Fatalf("ScannedCount = %d, want 7", progress.ScannedCount)
+	return out, nil
+}
+
+func (m *memorySearcher) Del(_ context.Context, prefix string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix = utils.FixAndCleanPath(prefix)
+	dir, name := path.Dir(prefix), path.Base(prefix)
+	kept := m.nodes[:0]
+	for _, n := range m.nodes {
+		if prefix == "/" {
+			continue
+		}
+		if n.Parent == prefix || strings.HasPrefix(n.Parent, prefix+"/") {
+			continue
+		}
+		if n.Parent == dir && n.Name == name {
+			continue
+		}
+		kept = append(kept, n)
 	}
-	if progress.LastDoneTime == nil || !progress.LastDoneTime.Equal(lastDone) {
-		t.Fatalf("LastDoneTime = %v, want %v", progress.LastDoneTime, lastDone)
+	m.nodes = kept
+	return nil
+}
+
+func (m *memorySearcher) Release(context.Context) error { return nil }
+
+func (m *memorySearcher) Clear(context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nodes = nil
+	return nil
+}
+
+func (m *memorySearcher) Count(context.Context) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return int64(len(m.nodes)), nil
+}
+
+func (m *memorySearcher) CountByPrefix(_ context.Context, prefix string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix = utils.FixAndCleanPath(prefix)
+	if prefix == "/" {
+		return int64(len(m.nodes)), nil
 	}
-	if progress.LastAttemptTime == nil || !progress.LastAttemptTime.Equal(now) {
-		t.Fatalf("LastAttemptTime = %v, want %v", progress.LastAttemptTime, now)
+	dir, name := path.Dir(prefix), path.Base(prefix)
+	var count int64
+	for _, n := range m.nodes {
+		if n.Parent == prefix || strings.HasPrefix(n.Parent, prefix+"/") || (n.Parent == dir && n.Name == name) {
+			count++
+		}
 	}
-	if progress.Error != "storage unavailable" {
-		t.Fatalf("Error = %q, want storage unavailable", progress.Error)
+	return count, nil
+}
+
+func (m *memorySearcher) hasPath(fullPath string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	fullPath = utils.FixAndCleanPath(fullPath)
+	dir, name := path.Dir(fullPath), path.Base(fullPath)
+	for _, n := range m.nodes {
+		if n.Parent == dir && n.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+type mockStorage struct {
+	model.Storage
+	driverName string
+	dirs       map[string][]model.Obj
+	dirErrs    map[string]error
+	onList     func(dirPath string)
+}
+
+func (s *mockStorage) Config() driver.Config {
+	return driver.Config{Name: s.driverName, NoCache: true}
+}
+func (s *mockStorage) GetAddition() driver.Additional { return nil }
+func (s *mockStorage) Init(context.Context) error     { return nil }
+func (s *mockStorage) Drop(context.Context) error     { return nil }
+func (s *mockStorage) GetRoot(context.Context) (model.Obj, error) {
+	return &model.Object{Name: "root", Path: "/", IsFolder: true}, nil
+}
+func (s *mockStorage) Link(context.Context, model.Obj, model.LinkArgs) (*model.Link, error) {
+	return nil, nil
+}
+func (s *mockStorage) List(_ context.Context, dir model.Obj, _ model.ListArgs) ([]model.Obj, error) {
+	p := utils.FixAndCleanPath(dir.GetPath())
+	if s.onList != nil {
+		s.onList(p)
+	}
+	if err, ok := s.dirErrs[p]; ok {
+		return nil, err
+	}
+	return s.dirs[p], nil
+}
+
+func setupSearchTest(t *testing.T, s searcher.Searcher) {
+	t.Helper()
+	prevConf := conf.Conf
+	prevInstance := instance
+	database, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf.Conf = conf.DefaultConfig(t.TempDir())
+	db.Init(database)
+	instance = s
+	t.Cleanup(func() {
+		instance = prevInstance
+		conf.Conf = prevConf
+		op.Cache.ClearAll()
+	})
+}
+
+func mockDir(fullPath string) *model.Object {
+	return &model.Object{Name: path.Base(fullPath), Path: fullPath, IsFolder: true}
+}
+
+func mockFile(fullPath string, size int64) *model.Object {
+	return &model.Object{Name: path.Base(fullPath), Path: fullPath, Size: size}
+}
+
+func TestBuildFullIndexContinuesAcrossFailedStorageAndPreservesOldData(t *testing.T) {
+	mem := &memorySearcher{
+		autoUpdate: true,
+		nodes: []model.SearchNode{
+			{Parent: "/", Name: "broken", IsDir: true},
+			{Parent: "/broken", Name: "old.mp4", Size: 100},
+		},
+	}
+	setupSearchTest(t, mem)
+
+	healthy := &mockStorage{
+		Storage:    model.Storage{MountPath: "/healthy", Status: op.WORK},
+		driverName: "Mock",
+		dirs: map[string][]model.Obj{
+			"/": {mockFile("/a.mp4", 10), mockFile("/b.mp4", 20)},
+		},
+	}
+	broken := &mockStorage{
+		Storage:    model.Storage{MountPath: "/broken", Status: op.WORK},
+		driverName: "Mock",
+		dirErrs:    map[string]error{"/": errors.New("storage offline")},
+	}
+	other := &mockStorage{
+		Storage:    model.Storage{MountPath: "/other", Status: op.WORK},
+		driverName: "Mock",
+		dirs: map[string][]model.Obj{
+			"/": {mockFile("/c.mp4", 30)},
+		},
+	}
+
+	prevTime := time.Date(2026, time.November, 1, 10, 0, 0, 0, time.UTC)
+	prev := &model.IndexProgress{
+		ObjCount:     2,
+		LastDoneTime: &prevTime,
+		Storages: []model.StorageIndexStatus{
+			{MountPath: "/broken", Driver: "Mock", ObjCount: 2, UpdatedAt: &prevTime},
+		},
+	}
+
+	var stopped atomic.Bool
+	if err := buildFullIndex(context.Background(), []driver.Driver{healthy, broken, other}, prev, nil, 10, &stopped); err != nil {
+		t.Fatalf("buildFullIndex() error = %v, want nil on partial success", err)
+	}
+
+	for _, wantPath := range []string{"/healthy/a.mp4", "/healthy/b.mp4", "/other/c.mp4", "/broken/old.mp4"} {
+		if !mem.hasPath(wantPath) {
+			t.Errorf("expected %q to remain or be indexed, nodes = %#v", wantPath, mem.nodes)
+		}
+	}
+
+	progress, err := Progress()
+	if err != nil {
+		t.Fatalf("Progress() error = %v", err)
+	}
+	if progress.Status != model.IndexStatusPartial || !progress.IsDone {
+		t.Fatalf("status = %q is_done = %v, want partial/true", progress.Status, progress.IsDone)
+	}
+	if progress.LastDoneTime == nil || !progress.LastDoneTime.After(prevTime) {
+		t.Fatalf("LastDoneTime = %v, want updated after %v", progress.LastDoneTime, prevTime)
+	}
+	if progress.TotalStorages != 3 || progress.DoneStorages != 2 || progress.FailedStorages != 1 {
+		t.Fatalf("storages summary = total:%d done:%d failed:%d", progress.TotalStorages, progress.DoneStorages, progress.FailedStorages)
+	}
+	if progress.ErrorCount != 1 || len(progress.Errors) != 1 || progress.Errors[0].Path != "/broken" {
+		t.Fatalf("errors = count:%d items:%#v", progress.ErrorCount, progress.Errors)
+	}
+
+	byMount := map[string]model.StorageIndexStatus{}
+	for _, s := range progress.Storages {
+		byMount[s.MountPath] = s
+	}
+	if byMount["/healthy"].Status != model.IndexStatusDone || byMount["/healthy"].UpdatedAt == nil {
+		t.Fatalf("/healthy status = %#v", byMount["/healthy"])
+	}
+	if byMount["/broken"].Status != model.IndexStatusFailed || byMount["/broken"].UpdatedAt == nil || !byMount["/broken"].UpdatedAt.Equal(prevTime) {
+		t.Fatalf("/broken should keep previous UpdatedAt: %#v", byMount["/broken"])
+	}
+	if byMount["/other"].Status != model.IndexStatusDone || byMount["/other"].UpdatedAt == nil {
+		t.Fatalf("/other status = %#v", byMount["/other"])
 	}
 }
 
-func TestCompletedBuildProgressReportsPartialReplacement(t *testing.T) {
-	lastDone := time.Date(2026, time.September, 8, 12, 0, 0, 0, time.Local)
-	previous := &model.IndexProgress{ObjCount: 42, LastDoneTime: &lastDone}
-	now := lastDone.Add(time.Hour)
-	progress := completedBuildProgress(previous, 3, 20, false, now, errors.New("batch failed"))
-
-	if progress.ObjCount != 3 {
-		t.Fatalf("ObjCount = %d, want partial replacement count 3", progress.ObjCount)
+func TestBuildFullIndexSkipsFailedSubdirAndUpdatesHealthySiblings(t *testing.T) {
+	mem := &memorySearcher{
+		autoUpdate: true,
+		nodes: []model.SearchNode{
+			{Parent: "/", Name: "media", IsDir: true},
+			{Parent: "/media", Name: "good", IsDir: true},
+			{Parent: "/media/good", Name: "removed.mp4", Size: 10},
+			{Parent: "/media", Name: "bad", IsDir: true},
+			{Parent: "/media/bad", Name: "keep.mp4", Size: 20},
+		},
 	}
-	if progress.LastDoneTime == nil || !progress.LastDoneTime.Equal(lastDone) {
-		t.Fatalf("LastDoneTime = %v, want previous successful time %v", progress.LastDoneTime, lastDone)
+	setupSearchTest(t, mem)
+
+	media := &mockStorage{
+		Storage:    model.Storage{MountPath: "/media", Status: op.WORK},
+		driverName: "Emby",
+		dirs: map[string][]model.Obj{
+			"/":          {mockDir("/good"), mockDir("/bad"), mockDir("/also-good")},
+			"/good":      {mockFile("/good/new.mp4", 50)},
+			"/also-good": {mockFile("/also-good/ok.mp4", 60)},
+		},
+		dirErrs: map[string]error{
+			"/bad": errors.New("upstream 502"),
+		},
+	}
+
+	var stopped atomic.Bool
+	if err := buildFullIndex(context.Background(), []driver.Driver{media}, &model.IndexProgress{ObjCount: 5}, nil, 10, &stopped); err != nil {
+		t.Fatalf("buildFullIndex() error = %v", err)
+	}
+
+	if !mem.hasPath("/media/good/new.mp4") || mem.hasPath("/media/good/removed.mp4") {
+		t.Fatalf("/media/good was not synced properly: %#v", mem.nodes)
+	}
+	if !mem.hasPath("/media/also-good/ok.mp4") {
+		t.Fatalf("sibling /media/also-good was skipped after /media/bad error: %#v", mem.nodes)
+	}
+	if !mem.hasPath("/media/bad/keep.mp4") {
+		t.Fatalf("failed directory /media/bad lost its previous index: %#v", mem.nodes)
+	}
+
+	progress, err := Progress()
+	if err != nil {
+		t.Fatalf("Progress() error = %v", err)
+	}
+	if progress.Status != model.IndexStatusPartial || progress.LastDoneTime == nil {
+		t.Fatalf("progress = status:%q lastDone:%v", progress.Status, progress.LastDoneTime)
+	}
+	if len(progress.Storages) != 1 || progress.Storages[0].Status != model.IndexStatusPartial || progress.Storages[0].UpdatedAt == nil {
+		t.Fatalf("storage status = %#v", progress.Storages)
+	}
+	if len(progress.Errors) != 1 || progress.Errors[0].Path != "/media/bad" {
+		t.Fatalf("recorded errors = %#v", progress.Errors)
 	}
 }
 
-func TestNormalizeIndexProgressMigratesLegacyFailureTime(t *testing.T) {
+func TestBuildFullIndexAllStoragesFailedPreservesPreviousTimestamp(t *testing.T) {
+	mem := &memorySearcher{
+		autoUpdate: true,
+		nodes: []model.SearchNode{
+			{Parent: "/", Name: "broken", IsDir: true},
+			{Parent: "/broken", Name: "keep.mp4", Size: 10},
+		},
+	}
+	setupSearchTest(t, mem)
+
+	broken := &mockStorage{
+		Storage:    model.Storage{MountPath: "/broken", Status: op.WORK},
+		driverName: "Mock",
+		dirErrs:    map[string]error{"/": errors.New("timeout")},
+	}
+	lastDone := time.Date(2026, time.November, 1, 12, 0, 0, 0, time.UTC)
+	prev := &model.IndexProgress{ObjCount: 2, LastDoneTime: &lastDone}
+
+	var stopped atomic.Bool
+	err := buildFullIndex(context.Background(), []driver.Driver{broken}, prev, nil, 10, &stopped)
+	if err == nil {
+		t.Fatal("buildFullIndex() error = nil, want failure when nothing could be updated")
+	}
+	if !mem.hasPath("/broken/keep.mp4") {
+		t.Fatal("existing index was not preserved on failure")
+	}
+
+	progress, err := Progress()
+	if err != nil {
+		t.Fatalf("Progress() error = %v", err)
+	}
+	if progress.Status != model.IndexStatusFailed {
+		t.Fatalf("status = %q, want failed", progress.Status)
+	}
+	if progress.LastDoneTime == nil || !progress.LastDoneTime.Equal(lastDone) {
+		t.Fatalf("LastDoneTime = %v, want preserved %v", progress.LastDoneTime, lastDone)
+	}
+	if progress.LastAttemptTime == nil || !progress.LastAttemptTime.After(lastDone) {
+		t.Fatalf("LastAttemptTime = %v, want updated", progress.LastAttemptTime)
+	}
+}
+
+func TestBuildFullIndexStopPreservesCommittedAndUnscannedStorages(t *testing.T) {
+	mem := &memorySearcher{
+		autoUpdate: true,
+		nodes: []model.SearchNode{
+			{Parent: "/", Name: "second", IsDir: true},
+			{Parent: "/second", Name: "existing.mp4", Size: 10},
+		},
+	}
+	setupSearchTest(t, mem)
+
+	var stopped atomic.Bool
+	first := &mockStorage{
+		Storage:    model.Storage{MountPath: "/first", Status: op.WORK},
+		driverName: "Mock",
+		dirs:       map[string][]model.Obj{"/": {mockFile("/one.mp4", 10)}},
+	}
+	second := &mockStorage{
+		Storage:    model.Storage{MountPath: "/second", Status: op.WORK},
+		driverName: "Mock",
+		dirs:       map[string][]model.Obj{"/": {mockFile("/two.mp4", 20)}},
+		onList: func(string) {
+			stopped.Store(true)
+		},
+	}
+
+	err := buildFullIndex(context.Background(), []driver.Driver{first, second}, &model.IndexProgress{ObjCount: 2}, nil, 10, &stopped)
+	if !errors.Is(err, errBuildIndexStopped) {
+		t.Fatalf("buildFullIndex() error = %v, want errBuildIndexStopped", err)
+	}
+	if !mem.hasPath("/first/one.mp4") {
+		t.Fatal("first storage should remain committed after stop")
+	}
+	if !mem.hasPath("/second/existing.mp4") {
+		t.Fatal("second storage old index should be preserved after stop")
+	}
+	progress, err := Progress()
+	if err != nil {
+		t.Fatalf("Progress() error = %v", err)
+	}
+	if progress.Status != model.IndexStatusStopped || progress.LastDoneTime == nil {
+		t.Fatalf("progress = status:%q lastDone:%v", progress.Status, progress.LastDoneTime)
+	}
+}
+
+func TestNormalizeIndexProgressMigratesLegacyAndInterruptedState(t *testing.T) {
 	legacyFailureTime := time.Date(2026, time.September, 8, 14, 24, 31, 0, time.Local)
-	progress := &model.IndexProgress{
+	legacy := &model.IndexProgress{
+		IsDone:       true,
 		LastDoneTime: &legacyFailureTime,
 		Error:        "legacy failure",
 	}
-	normalizeIndexProgress(progress)
-	if progress.LastDoneTime != nil {
-		t.Fatalf("LastDoneTime = %v, want nil for a legacy failed build", progress.LastDoneTime)
+	normalizeIndexProgress(legacy)
+	if legacy.LastDoneTime != nil || legacy.LastAttemptTime == nil || !legacy.LastAttemptTime.Equal(legacyFailureTime) {
+		t.Fatalf("legacy normalized = %#v", legacy)
 	}
-	if progress.LastAttemptTime == nil || !progress.LastAttemptTime.Equal(legacyFailureTime) {
-		t.Fatalf("LastAttemptTime = %v, want %v", progress.LastAttemptTime, legacyFailureTime)
+	if legacy.Status != model.IndexStatusFailed {
+		t.Fatalf("legacy status = %q, want failed", legacy.Status)
+	}
+
+	interrupted := &model.IndexProgress{
+		IsDone:         false,
+		Status:         model.IndexStatusScanning,
+		CurrentStorage: "/media",
+		CurrentPath:    "/media/movies",
+	}
+	normalizeIndexProgress(interrupted)
+	if !interrupted.IsDone || interrupted.Status != model.IndexStatusStopped || interrupted.CurrentPath != "" {
+		t.Fatalf("interrupted normalized = %#v", interrupted)
+	}
+}
+
+func TestRecordAutoUpdateRefreshesTimestampAndCounts(t *testing.T) {
+	mem := &memorySearcher{
+		autoUpdate: true,
+		nodes: []model.SearchNode{
+			{Parent: "/", Name: "media", IsDir: true},
+			{Parent: "/media", Name: "a.mp4", Size: 1},
+			{Parent: "/media", Name: "b.mp4", Size: 2},
+		},
+	}
+	setupSearchTest(t, mem)
+
+	oldTime := time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)
+	WriteProgress(&model.IndexProgress{
+		ObjCount:     2,
+		IsDone:       true,
+		Status:       model.IndexStatusDone,
+		LastDoneTime: &oldTime,
+		Storages: []model.StorageIndexStatus{
+			{MountPath: "/media", Driver: "Mock", Status: model.IndexStatusDone, ObjCount: 2, UpdatedAt: &oldTime},
+		},
+	})
+
+	recordAutoUpdate(context.Background(), "/media/movies", 1, 0)
+
+	progress, err := Progress()
+	if err != nil {
+		t.Fatalf("Progress() error = %v", err)
+	}
+	if progress.ObjCount != 3 {
+		t.Fatalf("ObjCount = %d, want 3", progress.ObjCount)
+	}
+	if progress.LastDoneTime == nil || !progress.LastDoneTime.After(oldTime) {
+		t.Fatalf("LastDoneTime = %v, want after %v", progress.LastDoneTime, oldTime)
+	}
+	if progress.Storages[0].ObjCount != 3 || progress.Storages[0].UpdatedAt == nil || !progress.Storages[0].UpdatedAt.After(oldTime) {
+		t.Fatalf("storage progress not refreshed: %#v", progress.Storages[0])
+	}
+}
+
+func TestBuildFullIndexBleveFallbackBehavior(t *testing.T) {
+	// 1. Existing non-empty Bleve index is preserved when any storage fails.
+	bleveWithData := &memorySearcher{
+		autoUpdate: false,
+		nodes:      []model.SearchNode{{Parent: "/ok", Name: "old.mp4", Size: 10}},
+	}
+	setupSearchTest(t, bleveWithData)
+
+	okStorage := &mockStorage{
+		Storage:    model.Storage{MountPath: "/ok", Status: op.WORK},
+		driverName: "Mock",
+		dirs:       map[string][]model.Obj{"/": {mockFile("/new.mp4", 20)}},
+	}
+	badStorage := &mockStorage{
+		Storage:    model.Storage{MountPath: "/bad", Status: op.WORK},
+		driverName: "Mock",
+		dirErrs:    map[string]error{"/": errors.New("offline")},
+	}
+
+	var stopped atomic.Bool
+	err := buildFullIndex(context.Background(), []driver.Driver{okStorage, badStorage}, &model.IndexProgress{ObjCount: 1}, nil, 10, &stopped)
+	if err == nil {
+		t.Fatal("expected error when non-incremental searcher preserves existing index")
+	}
+	if !bleveWithData.hasPath("/ok/old.mp4") || bleveWithData.hasPath("/ok/new.mp4") {
+		t.Fatalf("existing Bleve index should be preserved, nodes = %#v", bleveWithData.nodes)
+	}
+
+	// 2. Empty initial Bleve index commits succeeded storages instead of staying empty.
+	emptyBleve := &memorySearcher{autoUpdate: false}
+	setupSearchTest(t, emptyBleve)
+	if err := buildFullIndex(context.Background(), []driver.Driver{okStorage, badStorage}, &model.IndexProgress{}, nil, 10, &stopped); err != nil {
+		t.Fatalf("empty Bleve partial build error = %v", err)
+	}
+	if !emptyBleve.hasPath("/ok/new.mp4") {
+		t.Fatalf("empty Bleve should index succeeded storage, nodes = %#v", emptyBleve.nodes)
 	}
 }
 
