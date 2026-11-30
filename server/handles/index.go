@@ -2,6 +2,7 @@ package handles
 
 import (
 	"context"
+	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -9,7 +10,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 	"github.com/gin-gonic/gin"
-	log "github.com/sirupsen/logrus"
 )
 
 type UpdateIndexReq struct {
@@ -19,17 +19,11 @@ type UpdateIndexReq struct {
 }
 
 func BuildIndex(c *gin.Context) {
-	if search.Running() {
-		common.ErrorStrResp(c, "index is running", 400)
+	if err := search.StartBuildIndex(context.Background(), []string{"/"},
+		conf.SlicesMap[conf.IgnorePaths], setting.GetInt(conf.MaxIndexDepth, 20), true); err != nil {
+		common.ErrorResp(c, err, 400)
 		return
 	}
-	go func() {
-		err := search.BuildIndex(context.Background(), []string{"/"},
-			conf.SlicesMap[conf.IgnorePaths], setting.GetInt(conf.MaxIndexDepth, 20), true)
-		if err != nil {
-			log.Errorf("build index error: %+v", err)
-		}
-	}()
 	common.SuccessResp(c)
 }
 
@@ -39,21 +33,25 @@ func UpdateIndex(c *gin.Context) {
 		common.ErrorResp(c, err, 400)
 		return
 	}
-	if search.Running() {
-		common.ErrorStrResp(c, "index is running", 400)
-		return
-	}
 	if !search.Config(c).AutoUpdate {
 		common.ErrorStrResp(c, "update is not supported for current index", 400)
 		return
 	}
-	go func() {
-		err := search.BuildIndex(context.Background(), req.Paths,
-			conf.SlicesMap[conf.IgnorePaths], req.MaxDepth, false)
-		if err != nil {
-			log.Errorf("update index error: %+v", err)
+	paths := make([]string, 0, len(req.Paths))
+	for _, p := range req.Paths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			paths = append(paths, trimmed)
 		}
-	}()
+	}
+	if len(paths) == 0 {
+		common.ErrorStrResp(c, "paths cannot be empty", 400)
+		return
+	}
+	if err := search.StartBuildIndex(context.Background(), paths,
+		conf.SlicesMap[conf.IgnorePaths], req.MaxDepth, false); err != nil {
+		common.ErrorResp(c, err, 400)
+		return
+	}
 	common.SuccessResp(c)
 }
 

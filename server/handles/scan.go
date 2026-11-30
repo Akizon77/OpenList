@@ -34,14 +34,23 @@ func StopManualScan(c *gin.Context) {
 }
 
 type ManualScanResp struct {
-	ObjCount uint64 `json:"obj_count"`
-	IsDone   bool   `json:"is_done"`
+	ObjCount    uint64 `json:"obj_count"`
+	IsDone      bool   `json:"is_done"`
+	TargetPath  string `json:"target_path,omitempty"`
+	CurrentPath string `json:"current_path,omitempty"`
 }
 
 func GetManualScanProgress(c *gin.Context) {
+	targetPath, currentPath := op.ManualScanPaths()
+	running := op.ManualScanRunning()
+	if !running {
+		currentPath = ""
+	}
 	ret := ManualScanResp{
-		ObjCount: op.ScannedCount.Load(),
-		IsDone:   !op.ManualScanRunning(),
+		ObjCount:    op.ScannedCount.Load(),
+		IsDone:      !running,
+		TargetPath:  targetPath,
+		CurrentPath: currentPath,
 	}
 	common.SuccessResp(c, ret)
 }

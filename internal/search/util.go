@@ -15,9 +15,18 @@ import (
 )
 
 func Progress() (*model.IndexProgress, error) {
+	if tracker := getActiveTracker(); tracker != nil {
+		return tracker.liveSnapshot(), nil
+	}
 	progressMu.Lock()
-	defer progressMu.Unlock()
-	return readProgressUnlocked()
+	progress, err := readProgressUnlocked()
+	progressMu.Unlock()
+	if err != nil {
+		return progress, err
+	}
+	progress.SupportsUpdate = supportsIncrementalUpdate()
+	mergeIdleStorages(progress)
+	return progress, nil
 }
 
 func readProgressUnlocked() (*model.IndexProgress, error) {

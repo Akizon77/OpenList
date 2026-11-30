@@ -21,8 +21,11 @@ type StorageIndexStatus struct {
 	MountPath    string     `json:"mount_path"`
 	Driver       string     `json:"driver,omitempty"`
 	Status       string     `json:"status"`
+	SkipReason   string     `json:"skip_reason,omitempty"`
+	NativeSearch bool       `json:"native_search,omitempty"`
 	ObjCount     uint64     `json:"obj_count"`
 	ScannedCount uint64     `json:"scanned_count,omitempty"`
+	ScannedDirs  uint64     `json:"scanned_dirs,omitempty"`
 	ErrorCount   int        `json:"error_count,omitempty"`
 	Error        string     `json:"error,omitempty"`
 	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
@@ -39,9 +42,13 @@ type IndexErrorItem struct {
 type IndexProgress struct {
 	ObjCount        uint64               `json:"obj_count"`
 	ScannedCount    uint64               `json:"scanned_count"`
+	ScannedDirs     uint64               `json:"scanned_dirs,omitempty"`
+	WrittenCount    uint64               `json:"written_count,omitempty"`
+	WriteTotal      uint64               `json:"write_total,omitempty"`
 	IsDone          bool                 `json:"is_done"`
 	Status          string               `json:"status,omitempty"`
 	Mode            string               `json:"mode,omitempty"`
+	SupportsUpdate  bool                 `json:"supports_update"`
 	StartedAt       *time.Time           `json:"started_at,omitempty"`
 	UpdatedAt       *time.Time           `json:"updated_at,omitempty"`
 	LastDoneTime    *time.Time           `json:"last_done_time"`

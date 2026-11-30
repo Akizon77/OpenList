@@ -18,7 +18,7 @@
 | 代理请求头白名单 | `internal/net/header_allowlist.go` | `internal/model/args.go`、`internal/stream/util.go`、`server/common/proxy.go`（保持上游 `ProcessHeader` 两参数签名不变） |
 | Immich 驱动 | `drivers/immich/` | `drivers/all.go` |
 | 弹幕 | `internal/danmaku/`、`server/handles/danmaku.go` | `server/router.go`、`internal/bootstrap/data/setting.go`、`internal/conf/const.go` |
-| 固定存储遍历与索引保护 | `internal/fs/walk_storage.go`、`internal/search/build_progress.go`、`request_rate_limit.go`、`internal/search/searcher/counter.go`、`internal/search/db/count.go`、`internal/search/db_non_full_text/count.go` | `internal/search/build.go`、`util.go`、`internal/db/searchnode.go`、`server/handles/index.go`、`internal/model/search.go` |
+| 固定存储遍历与索引保护 | `internal/fs/walk_storage.go`、`internal/search/build_progress.go`、`request_rate_limit.go`、`internal/search/searcher/counter.go`、`internal/search/db/count.go`、`internal/search/db_non_full_text/count.go` | `internal/search/build.go`、`util.go`、`internal/db/searchnode.go`、`server/handles/index.go`、`internal/model/search.go`、`internal/op/recursive_list.go`、`server/handles/scan.go` |
 | 索引请求限流 | `internal/net/request_rate_limit.go` | `drivers/base/client.go`、`internal/net/serve.go`、`internal/op/fs.go` |
 
 几个刻意保留的上游差异：

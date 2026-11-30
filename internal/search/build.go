@@ -69,6 +69,30 @@ func (n namedObj) GetName() string {
 }
 
 func BuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth int, count bool) error {
+	run, err := prepareBuildIndex(ctx, indexPaths, ignorePaths, maxDepth, count)
+	if err != nil {
+		return err
+	}
+	return run()
+}
+
+// StartBuildIndex validates preconditions, persists the initial running state,
+// and launches the indexing job asynchronously so immediate progress polls see
+// the active task without racing the worker goroutine.
+func StartBuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth int, count bool) error {
+	run, err := prepareBuildIndex(ctx, indexPaths, ignorePaths, maxDepth, count)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if err := run(); err != nil && !stderrors.Is(err, errBuildIndexStopped) {
+			log.Errorf("index job error: %+v", err)
+		}
+	}()
+	return nil
+}
+
+func prepareBuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth int, count bool) (func() error, error) {
 	log.Infof("build index for: %+v", indexPaths)
 	log.Infof("ignore paths: %+v", ignorePaths)
 	requestRateLimit := setting.GetFloat(conf.IndexRequestRateLimit, 0)
@@ -78,21 +102,8 @@ func BuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth 
 	}
 	quit := make(chan struct{}, 1)
 	if !Quit.CompareAndSwap(nil, &quit) {
-		return errs.BuildIndexIsRunning
+		return nil, errs.BuildIndexIsRunning
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer Quit.Store(nil)
-
-	var stopped atomic.Bool
-	go func() {
-		select {
-		case <-quit:
-			stopped.Store(true)
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 
 	previousProgress, err := Progress()
 	if err != nil {
@@ -104,14 +115,48 @@ func BuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth 
 	if err != nil {
 		tracker := newIndexTracker(previousProgress, buildMode(count), cloneStorages(previousProgress.Storages))
 		tracker.finish(ctx, false, err)
-		return err
+		Quit.Store(nil)
+		return nil, err
 	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	var stopped atomic.Bool
+	go func() {
+		select {
+		case <-quit:
+			stopped.Store(true)
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	walkCtx := context.WithValue(ctx, conf.UserKey, admin)
 
 	if count && len(indexPaths) == 1 && utils.FixAndCleanPath(indexPaths[0]) == "/" {
-		return buildFullIndex(walkCtx, op.GetAllStorages(), previousProgress, ignorePaths, maxDepth, &stopped)
+		plans, initialStatuses, activeMounts, staleMounts := planFullIndexStorages(op.GetAllStorages(), previousProgress, ignorePaths)
+		tracker := newIndexTracker(previousProgress, "full", initialStatuses)
+		setActiveTracker(tracker)
+		tracker.flush(true)
+		return func() error {
+			defer func() {
+				setActiveTracker(nil)
+				cancel()
+				Quit.Store(nil)
+			}()
+			return runFullIndex(walkCtx, plans, activeMounts, staleMounts, ignorePaths, maxDepth, &stopped, tracker)
+		}, nil
 	}
-	return buildPathsIndex(walkCtx, previousProgress, indexPaths, ignorePaths, maxDepth, &stopped)
+
+	tracker := newIndexTracker(previousProgress, "update", cloneStorages(previousProgress.Storages))
+	setActiveTracker(tracker)
+	tracker.flush(true)
+	return func() error {
+		defer func() {
+			setActiveTracker(nil)
+			cancel()
+			Quit.Store(nil)
+		}()
+		return runPathsIndex(walkCtx, indexPaths, ignorePaths, maxDepth, &stopped, tracker)
+	}, nil
 }
 
 func buildMode(count bool) string {
@@ -124,15 +169,31 @@ func buildMode(count bool) string {
 func buildFullIndex(ctx context.Context, allStorages []driver.Driver, previous *model.IndexProgress, ignorePaths []string, maxDepth int, stopped *atomic.Bool) error {
 	plans, initialStatuses, activeMounts, staleMounts := planFullIndexStorages(allStorages, previous, ignorePaths)
 	tracker := newIndexTracker(previous, "full", initialStatuses)
+	setActiveTracker(tracker)
+	defer setActiveTracker(nil)
 	tracker.flush(true)
+	return runFullIndex(ctx, plans, activeMounts, staleMounts, ignorePaths, maxDepth, stopped, tracker)
+}
 
+func runFullIndex(
+	ctx context.Context,
+	plans []storagePlan,
+	activeMounts map[string]struct{},
+	staleMounts []string,
+	ignorePaths []string,
+	maxDepth int,
+	stopped *atomic.Bool,
+	tracker *indexTracker,
+) error {
 	if len(plans) == 0 {
 		if err := Clear(ctx); err != nil {
 			tracker.finish(ctx, false, err)
 			return err
 		}
+		tracker.mu.Lock()
 		tracker.objCount = 0
 		tracker.updatedAny = true
+		tracker.mu.Unlock()
 		tracker.finish(ctx, false, nil)
 		return nil
 	}
@@ -182,7 +243,7 @@ func buildFullIndexIncremental(
 			writeErr error
 		)
 		if res.dirErrors == 0 && !plan.hasChildMount {
-			writeErr = replaceSubtree(ctx, plan.mountPath, res.items)
+			writeErr = replaceSubtree(ctx, plan.mountPath, res.items, tracker)
 			if writeErr == nil {
 				if c, ok := countByPrefix(ctx, plan.mountPath); ok {
 					objCount = c
@@ -192,7 +253,7 @@ func buildFullIndexIncremental(
 			}
 		} else {
 			var added, deleted int
-			added, deleted, writeErr = syncListedDirs(ctx, plan.mountPath, res.rootObj, res.listedDirs, res.failedDirs)
+			added, deleted, writeErr = syncListedDirs(ctx, plan.mountPath, res.rootObj, res.listedDirs, res.failedDirs, tracker)
 			if writeErr == nil {
 				if c, ok := countByPrefix(ctx, plan.mountPath); ok {
 					objCount = c
@@ -285,13 +346,13 @@ func buildFullIndexReplaceAll(
 
 	// Non-incremental searchers (such as Bleve) can only rebuild via Clear.
 	// Preserve an existing index on partial failure; only write partial results when starting empty.
-	if tracker.errorCount > 0 && tracker.previous.ObjCount > 0 {
+	if tracker.totalErrors() > 0 && tracker.previous.ObjCount > 0 {
 		err := fmt.Errorf("当前索引后端不支持按存储局部更新，因存在异常已保留旧索引")
 		tracker.finish(ctx, false, err)
 		return err
 	}
 
-	if len(allItems) == 0 && tracker.errorCount > 0 {
+	if len(allItems) == 0 && tracker.totalErrors() > 0 {
 		progress := tracker.finish(ctx, false, nil)
 		return stderrors.New(progress.Error)
 	}
@@ -301,7 +362,7 @@ func buildFullIndexReplaceAll(
 		tracker.finish(ctx, false, err)
 		return err
 	}
-	if err := batchIndexChunked(ctx, allItems); err != nil {
+	if err := batchIndexChunked(ctx, allItems, tracker); err != nil {
 		tracker.finish(ctx, false, err)
 		return err
 	}
@@ -320,59 +381,61 @@ func buildFullIndexReplaceAll(
 	return nil
 }
 
-func buildPathsIndex(
+func runPathsIndex(
 	ctx context.Context,
-	previous *model.IndexProgress,
 	indexPaths, ignorePaths []string,
 	maxDepth int,
 	stopped *atomic.Bool,
+	tracker *indexTracker,
 ) error {
-	tracker := newIndexTracker(previous, "update", cloneStorages(previous.Storages))
-	tracker.flush(true)
-
 	for _, rawPath := range indexPaths {
 		if stopped.Load() {
 			break
 		}
 		indexPath := utils.FixAndCleanPath(rawPath)
-		mountPath := ""
-		if idx := findMatchingStorageIndex(tracker.storages, indexPath); idx >= 0 {
-			mountPath = tracker.storages[idx].MountPath
-		}
-		tracker.setCurrent(model.IndexStatusScanning, mountPath, indexPath)
+		mountPath := tracker.matchingStorageMount(indexPath)
+		tracker.startStorageUpdate(mountPath, indexPath)
 
 		fi, err := fs.Get(ctx, indexPath, &fs.GetArgs{})
 		if err != nil {
 			if stopped.Load() {
+				tracker.setStorageStatus(mountPath, model.IndexStatusStopped)
 				break
 			}
-			tracker.recordError(mountPath, indexPath, fmt.Errorf("get index path %s: %w", indexPath, err))
+			getErr := fmt.Errorf("get index path %s: %w", indexPath, err)
+			tracker.recordError(mountPath, indexPath, getErr)
+			tracker.markStorageFailed(mountPath, getErr, time.Now())
 			continue
 		}
 
 		res := scanVirtualPath(ctx, indexPath, mountPath, fi, ignorePaths, maxDepth, stopped, tracker)
 		if stopped.Load() {
+			tracker.setStorageStatus(mountPath, model.IndexStatusStopped)
 			break
 		}
 		if res.rootFailed {
+			tracker.markStorageFailed(mountPath, res.firstErr, time.Now())
 			continue
 		}
 
+		tracker.setStorageStatus(mountPath, model.IndexStatusWriting)
 		tracker.setCurrent(model.IndexStatusWriting, mountPath, indexPath)
 		var writeErr error
 		if res.dirErrors == 0 && indexPath != "/" && !hasChildMountInOp(indexPath) {
-			writeErr = replaceSubtree(ctx, indexPath, res.items)
+			writeErr = replaceSubtree(ctx, indexPath, res.items, tracker)
 		} else {
-			_, _, writeErr = syncListedDirs(ctx, indexPath, res.rootObj, res.listedDirs, res.failedDirs)
+			_, _, writeErr = syncListedDirs(ctx, indexPath, res.rootObj, res.listedDirs, res.failedDirs, tracker)
 		}
 		if writeErr != nil {
 			if stopped.Load() {
+				tracker.setStorageStatus(mountPath, model.IndexStatusStopped)
 				break
 			}
 			tracker.recordError(mountPath, indexPath, writeErr)
+			tracker.markStorageFailed(mountPath, writeErr, time.Now())
 			continue
 		}
-		tracker.markPathUpdated(ctx, indexPath, time.Now())
+		tracker.markPathUpdated(ctx, indexPath, res.dirErrors > 0, time.Now())
 	}
 
 	progress := tracker.finish(ctx, stopped.Load(), nil)
@@ -427,13 +490,23 @@ func planFullIndexStorages(
 		})
 
 		enabled := make([]driver.Driver, 0, len(group))
+		nativeSearch := false
 		for _, s := range group {
+			if _, ok := s.(driver.Searcher); ok {
+				nativeSearch = true
+			}
 			if !s.GetStorage().DisableIndex {
 				enabled = append(enabled, s)
 			}
 		}
 		ignored := matchesIgnorePath(mount, ignorePaths)
 		skipped := len(enabled) == 0 || ignored
+		skipReason := ""
+		if len(enabled) == 0 {
+			skipReason = "disabled"
+		} else if ignored {
+			skipReason = "ignored"
+		}
 		driverName := group[0].Config().Name
 		if len(enabled) > 0 {
 			driverName = enabled[0].Config().Name
@@ -456,12 +529,14 @@ func planFullIndexStorages(
 			prevUpdatedAt: cloneTime(prev.UpdatedAt),
 		})
 		statuses = append(statuses, model.StorageIndexStatus{
-			MountPath:   mount,
-			Driver:      driverName,
-			Status:      status,
-			ObjCount:    prev.ObjCount,
-			UpdatedAt:   cloneTime(prev.UpdatedAt),
-			LastAttempt: cloneTime(prev.LastAttempt),
+			MountPath:    mount,
+			Driver:       driverName,
+			Status:       status,
+			SkipReason:   skipReason,
+			NativeSearch: nativeSearch,
+			ObjCount:     prev.ObjCount,
+			UpdatedAt:    cloneTime(prev.UpdatedAt),
+			LastAttempt:  cloneTime(prev.LastAttempt),
 		})
 	}
 
@@ -559,6 +634,9 @@ func scanSingleStorage(
 			tracker.addScanned(mountPath, objPath)
 			return nil
 		},
+		OnDirStart: func(dirPath string) {
+			tracker.onDirStart(mountPath, dirPath)
+		},
 		OnDirList: func(dirPath string, objs []model.Obj) {
 			filtered := make([]model.Obj, 0, len(objs))
 			for _, obj := range objs {
@@ -639,6 +717,9 @@ func scanVirtualPath(
 			tracker.addScanned(mountPath, objPath)
 			return nil
 		},
+		OnDirStart: func(dirPath string) {
+			tracker.onDirStart(mountPath, dirPath)
+		},
 		OnDirList: func(dirPath string, objs []model.Obj) {
 			filtered := make([]model.Obj, 0, len(objs))
 			for _, obj := range objs {
@@ -672,11 +753,11 @@ func scanVirtualPath(
 	return res
 }
 
-func replaceSubtree(ctx context.Context, prefix string, items []ObjWithParent) error {
+func replaceSubtree(ctx context.Context, prefix string, items []ObjWithParent, tracker *indexTracker) error {
 	if err := Del(ctx, prefix); err != nil {
 		return fmt.Errorf("delete old index on %s: %w", prefix, err)
 	}
-	return batchIndexChunked(ctx, items)
+	return batchIndexChunked(ctx, items, tracker)
 }
 
 func syncListedDirs(
@@ -685,6 +766,7 @@ func syncListedDirs(
 	rootObj model.Obj,
 	dirs []listedDir,
 	failedDirs map[string]struct{},
+	tracker *indexTracker,
 ) (added int, deleted int, err error) {
 	var toAdd []ObjWithParent
 
@@ -749,17 +831,24 @@ func syncListedDirs(
 		}
 	}
 
-	if err := batchIndexChunked(ctx, toAdd); err != nil {
+	if err := batchIndexChunked(ctx, toAdd, tracker); err != nil {
 		return added, deleted, err
 	}
 	return len(toAdd), deleted, nil
 }
 
-func batchIndexChunked(ctx context.Context, items []ObjWithParent) error {
+func batchIndexChunked(ctx context.Context, items []ObjWithParent, tracker *indexTracker) error {
+	total := uint64(len(items))
+	if tracker != nil {
+		tracker.setWriteProgress(0, total)
+	}
 	for start := 0; start < len(items); start += searchBatchSize {
 		end := min(start+searchBatchSize, len(items))
 		if err := BatchIndex(ctx, items[start:end]); err != nil {
 			return err
+		}
+		if tracker != nil {
+			tracker.setWriteProgress(uint64(end), total)
 		}
 	}
 	return nil

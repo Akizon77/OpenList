@@ -18,10 +18,28 @@ import (
 var (
 	ManualScanCancel = atomic.Pointer[context.CancelFunc]{}
 	ScannedCount     = atomic.Uint64{}
+
+	manualScanMu          sync.RWMutex
+	manualScanTargetPath  string
+	manualScanCurrentPath string
 )
 
 func ManualScanRunning() bool {
 	return ManualScanCancel.Load() != nil
+}
+
+func ManualScanPaths() (targetPath, currentPath string) {
+	manualScanMu.RLock()
+	targetPath = manualScanTargetPath
+	currentPath = manualScanCurrentPath
+	manualScanMu.RUnlock()
+	return targetPath, currentPath
+}
+
+func setManualScanCurrentPath(p string) {
+	manualScanMu.Lock()
+	manualScanCurrentPath = p
+	manualScanMu.Unlock()
 }
 
 func BeginManualScan(rawPath string, limit float64) error {
@@ -32,8 +50,15 @@ func BeginManualScan(rawPath string, limit float64) error {
 		return errors.New("manual scan is running, please try later")
 	}
 	ScannedCount.Store(0)
+	manualScanMu.Lock()
+	manualScanTargetPath = rawPath
+	manualScanCurrentPath = rawPath
+	manualScanMu.Unlock()
 	go func() {
-		defer func() { (*ManualScanCancel.Swap(nil))() }()
+		defer func() {
+			setManualScanCurrentPath("")
+			(*ManualScanCancel.Swap(nil))()
+		}()
 		err := RecursivelyList(ctx, rawPath, rate.Limit(limit), &ScannedCount)
 		if err != nil {
 			log.Errorf("failed recursively list: %v", err)
@@ -97,6 +122,7 @@ func recursivelyListVirtual(ctx context.Context, rawPath string, limit rate.Limi
 }
 
 func RecursivelyListStorage(ctx context.Context, storage driver.Driver, actualPath string, limiter *rate.Limiter, counter *atomic.Uint64) {
+	setManualScanCurrentPath(utils.GetFullPath(storage.GetStorage().MountPath, actualPath))
 	objs, err := List(ctx, storage, actualPath, model.ListArgs{Refresh: true})
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {

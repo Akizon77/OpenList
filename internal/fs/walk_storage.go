@@ -19,6 +19,7 @@ import (
 // walking siblings; returning a non-nil error aborts the walk.
 type WalkCallbacks struct {
 	OnEntry    func(reqPath string, info model.Obj) error
+	OnDirStart func(dirPath string)
 	OnDirList  func(dirPath string, objs []model.Obj)
 	OnDirError func(dirPath string, err error) error
 }
@@ -60,6 +61,9 @@ func walkStorageFS(ctx context.Context, storage driver.Driver, mountPath, actual
 	if !info.IsDir() || depth == 0 {
 		return nil
 	}
+	if cb.OnDirStart != nil {
+		cb.OnDirStart(reqPath)
+	}
 	meta, _ := op.GetNearestMeta(reqPath)
 	objs, err := op.List(context.WithValue(ctx, conf.MetaKey, meta), storage, actualPath, model.ListArgs{SkipHook: true})
 	if err != nil {
@@ -96,6 +100,9 @@ func WalkFSWithCallbacks(ctx context.Context, depth int, name string, info model
 	}
 	if !info.IsDir() || depth == 0 {
 		return nil
+	}
+	if cb.OnDirStart != nil {
+		cb.OnDirStart(name)
 	}
 	meta, _ := op.GetNearestMeta(name)
 	objs, err := List(context.WithValue(ctx, conf.MetaKey, meta), name, &ListArgs{})

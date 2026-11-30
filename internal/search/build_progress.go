@@ -7,7 +7,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/search/searcher"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
@@ -18,7 +20,28 @@ const (
 	progressFlushInterval  = time.Second
 )
 
-var progressMu sync.Mutex
+var (
+	progressMu      sync.Mutex
+	activeTrackerMu sync.RWMutex
+	activeTracker   *indexTracker
+)
+
+func setActiveTracker(t *indexTracker) {
+	activeTrackerMu.Lock()
+	activeTracker = t
+	activeTrackerMu.Unlock()
+}
+
+func getActiveTracker() *indexTracker {
+	activeTrackerMu.RLock()
+	t := activeTracker
+	activeTrackerMu.RUnlock()
+	return t
+}
+
+func supportsIncrementalUpdate() bool {
+	return instance != nil && instance.Config().AutoUpdate
+}
 
 func normalizeIndexProgress(progress *model.IndexProgress) {
 	if progress.Error != "" && progress.LastAttemptTime == nil {
@@ -31,6 +54,8 @@ func normalizeIndexProgress(progress *model.IndexProgress) {
 		progress.Status = model.IndexStatusStopped
 		progress.CurrentStorage = ""
 		progress.CurrentPath = ""
+		progress.WrittenCount = 0
+		progress.WriteTotal = 0
 		if progress.Error == "" {
 			progress.Error = "上次索引因服务重启中断（已完成部分的索引已保留）"
 		}
@@ -53,7 +78,58 @@ func normalizeIndexProgress(progress *model.IndexProgress) {
 	}
 }
 
+func countStorageStatuses(storages []model.StorageIndexStatus) (total, done, failed int) {
+	for _, s := range storages {
+		switch s.Status {
+		case model.IndexStatusSkipped:
+			continue
+		case model.IndexStatusDone, model.IndexStatusPartial:
+			total++
+			done++
+		case model.IndexStatusFailed:
+			total++
+			failed++
+		default:
+			total++
+		}
+	}
+	return total, done, failed
+}
+
+func mergeIdleStorages(progress *model.IndexProgress) {
+	allStorages := op.GetAllStorages()
+	if len(allStorages) == 0 {
+		return
+	}
+	_, statuses, _, _ := planFullIndexStorages(allStorages, progress, conf.SlicesMap[conf.IgnorePaths])
+	prevByMount := make(map[string]model.StorageIndexStatus, len(progress.Storages))
+	for _, s := range progress.Storages {
+		prevByMount[utils.FixAndCleanPath(s.MountPath)] = s
+	}
+	for i := range statuses {
+		s := &statuses[i]
+		if s.Status == model.IndexStatusSkipped {
+			continue
+		}
+		prev, ok := prevByMount[s.MountPath]
+		if ok && prev.Status != "" &&
+			prev.Status != model.IndexStatusSkipped &&
+			prev.Status != model.IndexStatusPending &&
+			prev.Status != model.IndexStatusScanning &&
+			prev.Status != model.IndexStatusWriting {
+			s.Status = prev.Status
+			s.ErrorCount = prev.ErrorCount
+			s.Error = prev.Error
+		} else {
+			s.Status = model.IndexStatusIdle
+		}
+	}
+	progress.Storages = statuses
+	progress.TotalStorages, progress.DoneStorages, progress.FailedStorages = countStorageStatuses(statuses)
+}
+
 type indexTracker struct {
+	mu             sync.Mutex
 	previous       *model.IndexProgress
 	mode           string
 	startedAt      time.Time
@@ -63,6 +139,9 @@ type indexTracker struct {
 	currentPath    string
 	objCount       uint64
 	scannedCount   uint64
+	scannedDirs    uint64
+	writtenCount   uint64
+	writeTotal     uint64
 	lastDoneTime   *time.Time
 	storages       []model.StorageIndexStatus
 	storageIdx     map[string]int
@@ -92,45 +171,131 @@ func newIndexTracker(previous *model.IndexProgress, mode string, storages []mode
 	}
 }
 
-func (t *indexTracker) storageCounts() (total, done, failed int) {
-	for _, s := range t.storages {
-		switch s.Status {
-		case model.IndexStatusSkipped:
-			continue
-		case model.IndexStatusDone, model.IndexStatusPartial:
-			total++
-			done++
-		case model.IndexStatusFailed:
-			total++
-			failed++
-		default:
-			total++
-		}
+func (t *indexTracker) liveSnapshot() *model.IndexProgress {
+	t.mu.Lock()
+	snap := t.snapshotLocked(false, t.status, time.Now(), t.runningErrorSummaryLocked())
+	t.mu.Unlock()
+	return snap
+}
+
+func (t *indexTracker) totalErrors() int {
+	t.mu.Lock()
+	n := t.errorCount
+	t.mu.Unlock()
+	return n
+}
+
+func (t *indexTracker) matchingStorageMount(targetPath string) string {
+	t.mu.Lock()
+	idx := findMatchingStorageIndex(t.storages, targetPath)
+	mount := ""
+	if idx >= 0 {
+		mount = t.storages[idx].MountPath
 	}
-	return total, done, failed
+	t.mu.Unlock()
+	return mount
 }
 
 func (t *indexTracker) setStorageStatus(mountPath, status string) {
+	t.mu.Lock()
 	if i, ok := t.storageIdx[mountPath]; ok {
 		t.storages[i].Status = status
+	}
+	t.mu.Unlock()
+}
+
+func (t *indexTracker) startStorageUpdate(mountPath, targetPath string) {
+	t.mu.Lock()
+	t.status = model.IndexStatusScanning
+	t.currentStorage = mountPath
+	t.currentPath = targetPath
+	t.writtenCount = 0
+	t.writeTotal = 0
+	if i, ok := t.storageIdx[mountPath]; ok {
+		s := &t.storages[i]
+		s.Status = model.IndexStatusScanning
+		s.ScannedCount = 0
+		s.ScannedDirs = 0
+		s.ErrorCount = 0
+		s.Error = ""
+	}
+	now := time.Now()
+	t.lastFlush = now
+	snap := t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	t.mu.Unlock()
+	WriteProgress(snap)
+}
+
+func (t *indexTracker) onDirStart(mountPath, dirPath string) {
+	t.mu.Lock()
+	t.scannedDirs++
+	t.currentStorage = mountPath
+	t.currentPath = dirPath
+	if i, ok := t.storageIdx[mountPath]; ok {
+		t.storages[i].ScannedDirs++
+	}
+	var snap *model.IndexProgress
+	now := time.Now()
+	if now.Sub(t.lastFlush) >= progressFlushInterval {
+		t.lastFlush = now
+		snap = t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	}
+	t.mu.Unlock()
+	if snap != nil {
+		WriteProgress(snap)
 	}
 }
 
 func (t *indexTracker) addScanned(mountPath, curPath string) {
+	t.mu.Lock()
 	t.scannedCount++
 	t.currentStorage = mountPath
 	t.currentPath = curPath
 	if i, ok := t.storageIdx[mountPath]; ok {
 		t.storages[i].ScannedCount++
 	}
-	t.flush(false)
+	var snap *model.IndexProgress
+	now := time.Now()
+	if now.Sub(t.lastFlush) >= progressFlushInterval {
+		t.lastFlush = now
+		snap = t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	}
+	t.mu.Unlock()
+	if snap != nil {
+		WriteProgress(snap)
+	}
 }
 
 func (t *indexTracker) setCurrent(status, mountPath, curPath string) {
+	t.mu.Lock()
 	t.status = status
 	t.currentStorage = mountPath
 	t.currentPath = curPath
-	t.flush(true)
+	if status != model.IndexStatusWriting {
+		t.writtenCount = 0
+		t.writeTotal = 0
+	}
+	now := time.Now()
+	t.lastFlush = now
+	snap := t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	t.mu.Unlock()
+	WriteProgress(snap)
+}
+
+func (t *indexTracker) setWriteProgress(written, total uint64) {
+	t.mu.Lock()
+	t.writtenCount = written
+	t.writeTotal = total
+	var snap *model.IndexProgress
+	now := time.Now()
+	if now.Sub(t.lastFlush) >= progressFlushInterval {
+		t.lastFlush = now
+		snap = t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	}
+	t.mu.Unlock()
+	if snap != nil {
+		WriteProgress(snap)
+	}
 }
 
 func (t *indexTracker) recordError(mountPath, errPath string, err error) {
@@ -138,6 +303,7 @@ func (t *indexTracker) recordError(mountPath, errPath string, err error) {
 		return
 	}
 	msg := truncateRunes(err.Error(), maxIndexErrorRunes)
+	t.mu.Lock()
 	t.errorCount++
 	if len(t.errors) < maxRecordedIndexErrors {
 		t.errors = append(t.errors, model.IndexErrorItem{
@@ -153,10 +319,22 @@ func (t *indexTracker) recordError(mountPath, errPath string, err error) {
 			t.storages[i].Error = msg
 		}
 	}
-	t.flush(t.errorCount == 1)
+	var snap *model.IndexProgress
+	now := time.Now()
+	if t.errorCount == 1 || now.Sub(t.lastFlush) >= progressFlushInterval {
+		t.lastFlush = now
+		snap = t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	}
+	t.mu.Unlock()
+	if snap != nil {
+		WriteProgress(snap)
+	}
 }
 
 func (t *indexTracker) markStorageCommitted(ctx context.Context, mountPath string, objCount uint64, partial bool, now time.Time) {
+	totalCount, hasTotal := countTotal(ctx)
+
+	t.mu.Lock()
 	if i, ok := t.storageIdx[mountPath]; ok {
 		s := &t.storages[i]
 		if partial {
@@ -171,11 +349,17 @@ func (t *indexTracker) markStorageCommitted(ctx context.Context, mountPath strin
 	}
 	t.updatedAny = true
 	t.lastDoneTime = cloneTime(&now)
-	t.refreshTotalCount(ctx)
-	t.flush(true)
+	t.writtenCount = 0
+	t.writeTotal = 0
+	t.applyTotalCountLocked(totalCount, hasTotal)
+	t.lastFlush = now
+	snap := t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	t.mu.Unlock()
+	WriteProgress(snap)
 }
 
 func (t *indexTracker) markStorageFailed(mountPath string, err error, now time.Time) {
+	t.mu.Lock()
 	if i, ok := t.storageIdx[mountPath]; ok {
 		s := &t.storages[i]
 		s.Status = model.IndexStatusFailed
@@ -184,25 +368,60 @@ func (t *indexTracker) markStorageFailed(mountPath string, err error, now time.T
 			s.Error = truncateRunes(err.Error(), maxIndexErrorRunes)
 		}
 	}
-	t.flush(true)
+	t.writtenCount = 0
+	t.writeTotal = 0
+	t.lastFlush = now
+	snap := t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	t.mu.Unlock()
+	WriteProgress(snap)
 }
 
-func (t *indexTracker) markPathUpdated(ctx context.Context, updatedPath string, now time.Time) {
+func (t *indexTracker) markPathUpdated(ctx context.Context, updatedPath string, partial bool, now time.Time) {
+	t.mu.Lock()
+	idx := findMatchingStorageIndex(t.storages, updatedPath)
+	mountPath := ""
+	if idx >= 0 {
+		mountPath = t.storages[idx].MountPath
+	}
+	t.mu.Unlock()
+
+	var (
+		storageCount    uint64
+		hasStorageCount bool
+	)
+	if mountPath != "" {
+		storageCount, hasStorageCount = countByPrefix(ctx, mountPath)
+	}
+	totalCount, hasTotal := countTotal(ctx)
+
+	t.mu.Lock()
 	t.updatedAny = true
 	t.lastDoneTime = cloneTime(&now)
-	if idx := findMatchingStorageIndex(t.storages, updatedPath); idx >= 0 {
-		t.storages[idx].UpdatedAt = cloneTime(&now)
-		t.storages[idx].LastAttempt = cloneTime(&now)
-		if c, ok := countByPrefix(ctx, t.storages[idx].MountPath); ok {
-			t.storages[idx].ObjCount = c
+	t.writtenCount = 0
+	t.writeTotal = 0
+	if idx >= 0 && idx < len(t.storages) {
+		s := &t.storages[idx]
+		if partial {
+			s.Status = model.IndexStatusPartial
+		} else {
+			s.Status = model.IndexStatusDone
+			s.Error = ""
+		}
+		s.UpdatedAt = cloneTime(&now)
+		s.LastAttempt = cloneTime(&now)
+		if hasStorageCount {
+			s.ObjCount = storageCount
 		}
 	}
-	t.refreshTotalCount(ctx)
-	t.flush(true)
+	t.applyTotalCountLocked(totalCount, hasTotal)
+	t.lastFlush = now
+	snap := t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	t.mu.Unlock()
+	WriteProgress(snap)
 }
 
-func (t *indexTracker) refreshTotalCount(ctx context.Context) {
-	if total, ok := countTotal(ctx); ok {
+func (t *indexTracker) applyTotalCountLocked(total uint64, hasTotal bool) {
+	if hasTotal {
 		t.objCount = total
 		return
 	}
@@ -217,7 +436,7 @@ func (t *indexTracker) refreshTotalCount(ctx context.Context) {
 	}
 }
 
-func (t *indexTracker) runningErrorSummary() string {
+func (t *indexTracker) runningErrorSummaryLocked() string {
 	if t.errorCount == 0 {
 		return ""
 	}
@@ -228,16 +447,18 @@ func (t *indexTracker) runningErrorSummary() string {
 	return fmt.Sprintf("索引进行中（已跳过 %d 处错误，继续索引其他目录）%s", t.errorCount, first)
 }
 
-func (t *indexTracker) snapshot(isDone bool, status string, now time.Time, errSummary string) *model.IndexProgress {
-	total, done, failed := t.storageCounts()
+func (t *indexTracker) snapshotLocked(isDone bool, status string, now time.Time, errSummary string) *model.IndexProgress {
+	total, done, failed := countStorageStatuses(t.storages)
 	storagesCopy := append([]model.StorageIndexStatus(nil), t.storages...)
 	errorsCopy := append([]model.IndexErrorItem(nil), t.errors...)
 	p := &model.IndexProgress{
 		ObjCount:        t.objCount,
 		ScannedCount:    t.scannedCount,
+		ScannedDirs:     t.scannedDirs,
 		IsDone:          isDone,
 		Status:          status,
 		Mode:            t.mode,
+		SupportsUpdate:  supportsIncrementalUpdate(),
 		StartedAt:       cloneTime(&t.startedAt),
 		UpdatedAt:       cloneTime(&now),
 		LastDoneTime:    cloneTime(t.lastDoneTime),
@@ -253,6 +474,8 @@ func (t *indexTracker) snapshot(isDone bool, status string, now time.Time, errSu
 	if !isDone {
 		p.CurrentStorage = t.currentStorage
 		p.CurrentPath = t.currentPath
+		p.WrittenCount = t.writtenCount
+		p.WriteTotal = t.writeTotal
 	} else {
 		p.LastAttemptTime = cloneTime(&now)
 	}
@@ -260,18 +483,25 @@ func (t *indexTracker) snapshot(isDone bool, status string, now time.Time, errSu
 }
 
 func (t *indexTracker) flush(force bool) {
+	t.mu.Lock()
 	now := time.Now()
 	if !force && now.Sub(t.lastFlush) < progressFlushInterval {
+		t.mu.Unlock()
 		return
 	}
 	t.lastFlush = now
-	WriteProgress(t.snapshot(false, t.status, now, t.runningErrorSummary()))
+	snap := t.snapshotLocked(false, t.status, now, t.runningErrorSummaryLocked())
+	t.mu.Unlock()
+	WriteProgress(snap)
 }
 
 func (t *indexTracker) finish(ctx context.Context, stopped bool, fatalErr error) *model.IndexProgress {
+	totalCount, hasTotal := countTotal(ctx)
 	now := time.Now()
-	t.refreshTotalCount(ctx)
-	total, done, failed := t.storageCounts()
+
+	t.mu.Lock()
+	t.applyTotalCountLocked(totalCount, hasTotal)
+	total, done, failed := countStorageStatuses(t.storages)
 
 	var status, errSummary string
 	switch {
@@ -295,7 +525,7 @@ func (t *indexTracker) finish(ctx context.Context, stopped bool, fatalErr error)
 	case t.updatedAny:
 		status = model.IndexStatusPartial
 		t.lastDoneTime = cloneTime(&now)
-		details := t.formatErrorPreview(fatalErr)
+		details := t.formatErrorPreviewLocked(fatalErr)
 		if t.mode == "full" && total > 0 {
 			if failed > 0 {
 				errSummary = fmt.Sprintf("部分索引已更新（%d/%d 个存储已更新，%d 个存储失败，共 %d 处错误；异常目录已保留旧索引）：%s",
@@ -309,16 +539,19 @@ func (t *indexTracker) finish(ctx context.Context, stopped bool, fatalErr error)
 		}
 	default:
 		status = model.IndexStatusFailed
-		details := t.formatErrorPreview(fatalErr)
+		details := t.formatErrorPreviewLocked(fatalErr)
 		errSummary = fmt.Sprintf("索引失败（共 %d 处错误，已保留旧索引）：%s", max(t.errorCount, 1), details)
 	}
 
-	progress := t.snapshot(true, status, now, errSummary)
+	t.writtenCount = 0
+	t.writeTotal = 0
+	progress := t.snapshotLocked(true, status, now, errSummary)
+	t.mu.Unlock()
 	WriteProgress(progress)
 	return progress
 }
 
-func (t *indexTracker) formatErrorPreview(extra error) string {
+func (t *indexTracker) formatErrorPreviewLocked(extra error) string {
 	const maxItems = 3
 	parts := make([]string, 0, maxItems+1)
 	for i := 0; i < len(t.errors) && i < maxItems; i++ {

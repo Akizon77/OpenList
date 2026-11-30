@@ -13,6 +13,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/search/searcher"
@@ -577,5 +578,130 @@ func TestLockUpdateAllowsDifferentParents(t *testing.T) {
 	case <-secondAcquired:
 	case <-time.After(time.Second):
 		t.Fatal("update for a different parent was blocked")
+	}
+}
+
+type mockNativeSearchStorage struct {
+	mockStorage
+}
+
+func (s *mockNativeSearchStorage) Search(context.Context, driver.DriverSearchArgs) ([]model.SearchNode, int64, error) {
+	return nil, 0, nil
+}
+
+func TestPlanFullIndexStoragesMarksSkipReasonAndNativeSearch(t *testing.T) {
+	emby := &mockNativeSearchStorage{
+		mockStorage: mockStorage{
+			Storage:    model.Storage{MountPath: "/emby", Status: op.WORK, DisableIndex: true},
+			driverName: "Emby",
+		},
+	}
+	ignored := &mockStorage{
+		Storage:    model.Storage{MountPath: "/temp", Status: op.WORK},
+		driverName: "Local",
+	}
+	normal := &mockStorage{
+		Storage:    model.Storage{MountPath: "/media", Status: op.WORK},
+		driverName: "Local",
+	}
+
+	_, statuses, _, _ := planFullIndexStorages([]driver.Driver{emby, ignored, normal}, nil, []string{"/temp"})
+	byMount := map[string]model.StorageIndexStatus{}
+	for _, s := range statuses {
+		byMount[s.MountPath] = s
+	}
+
+	if !byMount["/emby"].NativeSearch || byMount["/emby"].Status != model.IndexStatusSkipped || byMount["/emby"].SkipReason != "disabled" {
+		t.Fatalf("/emby status = %#v, want skipped/disabled + native_search", byMount["/emby"])
+	}
+	if byMount["/temp"].Status != model.IndexStatusSkipped || byMount["/temp"].SkipReason != "ignored" {
+		t.Fatalf("/temp status = %#v, want skipped/ignored", byMount["/temp"])
+	}
+	if byMount["/media"].NativeSearch || byMount["/media"].Status != model.IndexStatusPending || byMount["/media"].SkipReason != "" {
+		t.Fatalf("/media status = %#v, want pending without skip_reason", byMount["/media"])
+	}
+}
+
+func TestStartBuildIndexExposesRunningProgressImmediately(t *testing.T) {
+	mem := &memorySearcher{autoUpdate: true}
+	setupSearchTest(t, mem)
+
+	if err := db.CreateUser(&model.User{Username: "admin", Role: model.ADMIN}); err != nil {
+		t.Fatalf("CreateUser(admin) error = %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	driverName := t.Name()
+	op.RegisterDriver(func() driver.Driver {
+		return &nativeSearchStub{
+			mockStorage: mockStorage{
+				driverName: driverName,
+				dirs:       map[string][]model.Obj{"/": {mockFile("/a.mp4", 10)}},
+				onList: func(string) {
+					select {
+					case <-entered:
+					default:
+						close(entered)
+					}
+					<-release
+				},
+			},
+		}
+	})
+	id, err := op.CreateStorage(context.Background(), model.Storage{
+		MountPath: "/slow",
+		Driver:    driverName,
+		Addition:  "{}",
+	})
+	if err != nil {
+		t.Fatalf("CreateStorage error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = op.DeleteStorageById(context.Background(), id)
+	})
+
+	if err := StartBuildIndex(context.Background(), []string{"/"}, nil, 10, true); err != nil {
+		t.Fatalf("StartBuildIndex() error = %v", err)
+	}
+	if err := StartBuildIndex(context.Background(), []string{"/"}, nil, 10, true); !errors.Is(err, errs.BuildIndexIsRunning) {
+		t.Fatalf("second StartBuildIndex() error = %v, want BuildIndexIsRunning", err)
+	}
+
+	progress, err := Progress()
+	if err != nil {
+		t.Fatalf("Progress() error = %v", err)
+	}
+	if progress.IsDone || progress.Status != model.IndexStatusScanning || !progress.SupportsUpdate {
+		t.Fatalf("immediate progress = %#v, want running scanning with supports_update", progress)
+	}
+
+	<-entered
+	live, err := Progress()
+	if err != nil {
+		t.Fatalf("live Progress() error = %v", err)
+	}
+	if live.CurrentPath != "/slow" || live.ScannedDirs < 1 {
+		t.Fatalf("live progress = path:%q dirs:%d, want /slow and >=1", live.CurrentPath, live.ScannedDirs)
+	}
+
+	close(release)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !Running() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if Running() {
+		t.Fatal("index build did not finish in time")
+	}
+
+	done, err := Progress()
+	if err != nil {
+		t.Fatalf("final Progress() error = %v", err)
+	}
+	if !done.IsDone || done.Status != model.IndexStatusDone || done.ObjCount < 1 {
+		t.Fatalf("final progress = %#v, want done with indexed objects", done)
 	}
 }
