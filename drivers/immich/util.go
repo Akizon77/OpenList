@@ -180,7 +180,8 @@ func namedObjects(objects []*Object, parentPath string, reserved ...string) []mo
 		if counts[name] > 1 {
 			name = stem + " [" + obj.ID + "]" + ext
 		}
-		for i := 1; used[name] || name != obj.Name && counts[name] > 0; i++ {
+		// Avoid colliding with either already-assigned names or another item's original name.
+		for i := 1; used[name] || (name != obj.Name && counts[name] > 0); i++ {
 			name = fmt.Sprintf("%s [%s-%d]%s", stem, obj.ID, i, ext)
 		}
 		used[name] = true

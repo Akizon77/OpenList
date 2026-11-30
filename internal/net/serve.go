@@ -10,7 +10,6 @@ import (
 	"mime/multipart"
 	gonet "net"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -269,15 +268,12 @@ var unsafeProxyHeaders = map[string]struct{}{
 	"x-real-ip":           {},
 }
 
-func ProcessHeader(origin, override http.Header, allowlist []string) http.Header {
+func ProcessHeader(origin, override http.Header) http.Header {
 	result := http.Header{}
 	// client header
 	for h, val := range origin {
 		lower := strings.ToLower(h)
 		if _, unsafe := unsafeProxyHeaders[lower]; unsafe {
-			continue
-		}
-		if allowlist != nil && !slices.Contains(allowlist, http.CanonicalHeaderKey(h)) {
 			continue
 		}
 		if utils.SliceContains(conf.SlicesMap[conf.ProxyIgnoreHeaders], lower) {

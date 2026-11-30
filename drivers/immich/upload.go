@@ -46,15 +46,16 @@ func (d *Immich) Put(ctx context.Context, dstDir model.Obj, file model.FileStrea
 
 	var envelope bytes.Buffer
 	writer := multipart.NewWriter(&envelope)
-	for key, value := range map[string]string{
-		"deviceId":       "OpenList",
-		"deviceAssetId":  uuid.NewString(),
-		"filename":       file.GetName(),
-		"fileCreatedAt":  created.UTC().Format(time.RFC3339Nano),
-		"fileModifiedAt": modified.UTC().Format(time.RFC3339Nano),
-		"metadata":       "[]",
-	} {
-		if err := writer.WriteField(key, value); err != nil {
+	fields := []struct{ key, value string }{
+		{"deviceId", "OpenList"},
+		{"deviceAssetId", uuid.NewString()},
+		{"filename", file.GetName()},
+		{"fileCreatedAt", created.UTC().Format(time.RFC3339Nano)},
+		{"fileModifiedAt", modified.UTC().Format(time.RFC3339Nano)},
+		{"metadata", "[]"},
+	}
+	for _, field := range fields {
+		if err := writer.WriteField(field.key, field.value); err != nil {
 			return err
 		}
 	}

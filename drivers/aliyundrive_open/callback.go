@@ -206,7 +206,7 @@ func (d *AliyundriveOpen) callbackRangeReader(url string, size int64) stream.Ran
 
 func openCallbackRange(ctx context.Context, url string, size int64, requested http_range.Range) (io.ReadCloser, bool, error) {
 	requestHeader, _ := ctx.Value(conf.RequestHeaderKey).(http.Header)
-	header := anet.ProcessHeader(requestHeader, nil, nil)
+	header := anet.ProcessHeader(requestHeader, nil)
 	header = http_range.ApplyRangeToHttpHeader(requested, header)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {

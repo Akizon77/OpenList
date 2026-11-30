@@ -49,8 +49,8 @@ func (l *Link) Clone() *Link {
 	return &Link{
 		URL:                    l.URL,
 		Header:                 l.Header,
-		RequestHeaderAllowlist: l.RequestHeaderAllowlist,
 		RangeReader:            l.RangeReader,
+		RequestHeaderAllowlist: l.RequestHeaderAllowlist,
 		Concurrency:            l.Concurrency,
 		PartSize:               l.PartSize,
 		ContentLength:          l.ContentLength,

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 )
@@ -22,12 +23,9 @@ type sidecarRef struct {
 	DeliveryURL   string
 }
 
-func encodeSidecarRef(ref sidecarRef) (string, error) {
-	data, err := json.Marshal(ref)
-	if err != nil {
-		return "", err
-	}
-	return sidecarIDPrefix + base64.RawURLEncoding.EncodeToString(data), nil
+func encodeSidecarRef(ref sidecarRef) string {
+	data, _ := json.Marshal(ref)
+	return sidecarIDPrefix + base64.RawURLEncoding.EncodeToString(data)
 }
 
 func decodeSidecarRef(id string) (sidecarRef, bool) {
@@ -48,9 +46,9 @@ func decodeSidecarRef(id string) (sidecarRef, bool) {
 	return ref, true
 }
 
-func (d *Emby) sidecarObjects(item embyItem, parentPath, displayName string, modifiedTime model.Obj) ([]model.Obj, error) {
+func (d *Emby) sidecarObjects(item embyItem, parentPath, displayName string, modified time.Time) []model.Obj {
 	if item.IsFolder || len(item.MediaSources) == 0 {
-		return nil, nil
+		return nil
 	}
 	baseName := strings.TrimSuffix(displayName, path.Ext(displayName))
 	seen := make(map[string]struct{})
@@ -70,27 +68,23 @@ func (d *Emby) sidecarObjects(item embyItem, parentPath, displayName string, mod
 				continue
 			}
 			seen[name] = struct{}{}
-			id, err := encodeSidecarRef(sidecarRef{
-				ItemID:        item.ID,
-				MediaSourceID: source.ID,
-				StreamIndex:   stream.Index,
-				Kind:          kind,
-				Extension:     extension,
-				DeliveryURL:   strings.TrimSpace(stream.DeliveryURL),
-			})
-			if err != nil {
-				return nil, err
-			}
 			result = append(result, &model.Object{
-				ID:       id,
+				ID: encodeSidecarRef(sidecarRef{
+					ItemID:        item.ID,
+					MediaSourceID: source.ID,
+					StreamIndex:   stream.Index,
+					Kind:          kind,
+					Extension:     extension,
+					DeliveryURL:   strings.TrimSpace(stream.DeliveryURL),
+				}),
 				Name:     name,
 				Path:     path.Join(parentPath, name),
-				Modified: modifiedTime.ModTime(),
+				Modified: modified,
 				IsFolder: false,
 			})
 		}
 	}
-	return result, nil
+	return result
 }
 
 func sidecarStreamInfo(stream embyMediaStream) (kind, extension string, ok bool) {

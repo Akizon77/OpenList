@@ -3,12 +3,10 @@ package emby
 import (
 	"testing"
 	"time"
-
-	"github.com/OpenListTeam/OpenList/v4/internal/model"
 )
 
 func TestSidecarObjectsExposeExternalStreams(t *testing.T) {
-	modified := &model.Object{Modified: time.Now()}
+	modified := time.Now()
 	item := embyItem{
 		ID:   "item-1",
 		Name: "episode.mkv",
@@ -40,10 +38,7 @@ func TestSidecarObjectsExposeExternalStreams(t *testing.T) {
 		}},
 	}
 
-	objects, err := (&Emby{}).sidecarObjects(item, "/episodes", "episode (IDitem-1).mkv", modified)
-	if err != nil {
-		t.Fatalf("sidecarObjects() error = %v", err)
-	}
+	objects := (&Emby{}).sidecarObjects(item, "/episodes", "episode (IDitem-1).mkv", modified)
 	if len(objects) != 2 {
 		t.Fatalf("sidecarObjects() returned %d objects, want 2", len(objects))
 	}

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
@@ -203,8 +204,8 @@ func (d *Emby) buildPlaybackInfo(ctx context.Context, itemID string, req embyPla
 		Name:                        detail.Name,
 		SeriesName:                  detail.SeriesName,
 		OriginalTitle:               detail.OriginalTitle,
-		SeasonNumber:                cloneInt(detail.ParentIndex),
-		EpisodeNumber:               cloneInt(detail.IndexNumber),
+		SeasonNumber:                detail.ParentIndex,
+		EpisodeNumber:               detail.IndexNumber,
 		MediaType:                   detail.MediaType,
 		RunTimeTicks:                detail.RunTimeTicks,
 		PlaybackPositionTicks:       detail.UserData.PlaybackPositionTicks,
@@ -268,25 +269,18 @@ func (d *Emby) buildPlaybackInfo(ctx context.Context, itemID string, req embyPla
 				}
 			}
 			info.PlaySessionID = plan.PlaySessionID
-			rawPlaybackURL := directURL
-			switch playbackMode {
-			case "direct":
-				info.PlaybackMethod = "DirectPlay"
-			case "transcode":
+			if playbackMode == "transcode" {
 				if plannedSource.TranscodingURL == "" {
 					return nil, fmt.Errorf("emby returned no transcoding URL for item %s", itemID)
 				}
-				rawPlaybackURL = plannedSource.TranscodingURL
+				resolved, resolveErr := d.resolveEmbyURL(plannedSource.TranscodingURL)
+				if resolveErr != nil {
+					return nil, resolveErr
+				}
 				info.PlaybackMethod = "Transcode"
-			default:
-				info.PlaybackMethod = "DirectPlay"
+				info.PlaybackURL = resolved
 			}
-			resolved, resolveErr := d.resolveEmbyURL(rawPlaybackURL)
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
-			info.PlaybackURL = resolved
-			info.PlaybackType = playbackURLType(resolved, plannedSource.Container)
+			info.PlaybackType = playbackURLType(info.PlaybackURL, plannedSource.Container)
 		}
 	}
 	if source := getPlaybackMediaSource(info.MediaSources, selectedSource.ID); source != nil && source.SupportsTranscoding {
@@ -305,14 +299,6 @@ func normalizePlaybackMode(mode string) string {
 	default:
 		return "auto"
 	}
-}
-
-func cloneInt(value *int) *int {
-	if value == nil {
-		return nil
-	}
-	cloned := *value
-	return &cloned
 }
 
 func (d *Emby) toPlaybackMediaSource(itemID, mediaType string, source embyMediaSource) (embyPlaybackMediaSource, error) {
@@ -509,6 +495,22 @@ func embyWebDeviceProfile(
 	}
 }
 
+var (
+	allowedDirectPlayContainers = map[string]struct{}{
+		"mp4": {}, "m4v": {}, "mov": {}, "webm": {}, "mkv": {}, "matroska": {},
+		"ts": {}, "mpegts": {}, "m2ts": {}, "flv": {}, "ogg": {}, "ogv": {},
+	}
+	allowedDirectPlayVideoCodecs = map[string]struct{}{
+		"h264": {}, "hevc": {}, "h265": {}, "av1": {}, "vp8": {}, "vp9": {}, "theora": {},
+	}
+	allowedDirectPlayAudioCodecs = map[string]struct{}{
+		"aac": {}, "mp3": {}, "opus": {}, "vorbis": {}, "ac3": {}, "eac3": {}, "flac": {}, "alac": {},
+	}
+	allowedHEVCCodecTags = map[string]struct{}{
+		"hvc1": {}, "hev1": {}, "dvh1": {}, "dvhe": {},
+	}
+)
+
 func normalizeDirectPlayProfiles(profiles []embyPlaybackDirectPlayProfile) []map[string]interface{} {
 	if profiles == nil {
 		profiles = []embyPlaybackDirectPlayProfile{
@@ -518,16 +520,9 @@ func normalizeDirectPlayProfiles(profiles []embyPlaybackDirectPlayProfile) []map
 	}
 	result := make([]map[string]interface{}, 0, len(profiles))
 	for _, profile := range profiles {
-		container := normalizeMediaList(profile.Container, map[string]struct{}{
-			"mp4": {}, "m4v": {}, "mov": {}, "webm": {}, "mkv": {}, "matroska": {},
-			"ts": {}, "mpegts": {}, "m2ts": {}, "flv": {}, "ogg": {}, "ogv": {},
-		})
-		videoCodec := normalizeMediaList(profile.VideoCodec, map[string]struct{}{
-			"h264": {}, "hevc": {}, "h265": {}, "av1": {}, "vp8": {}, "vp9": {}, "theora": {},
-		})
-		audioCodec := normalizeMediaList(profile.AudioCodec, map[string]struct{}{
-			"aac": {}, "mp3": {}, "opus": {}, "vorbis": {}, "ac3": {}, "eac3": {}, "flac": {}, "alac": {},
-		})
+		container := strings.Join(filterUniqueAllowed(strings.Split(profile.Container, ","), allowedDirectPlayContainers), ",")
+		videoCodec := strings.Join(filterUniqueAllowed(strings.Split(profile.VideoCodec, ","), allowedDirectPlayVideoCodecs), ",")
+		audioCodec := strings.Join(filterUniqueAllowed(strings.Split(profile.AudioCodec, ","), allowedDirectPlayAudioCodecs), ",")
 		if container == "" || videoCodec == "" {
 			continue
 		}
@@ -541,37 +536,23 @@ func normalizeDirectPlayProfiles(profiles []embyPlaybackDirectPlayProfile) []map
 	return result
 }
 
-func normalizeMediaList(value string, allowed map[string]struct{}) string {
-	seen := make(map[string]struct{})
-	result := make([]string, 0)
-	for _, part := range strings.Split(value, ",") {
-		part = strings.ToLower(strings.TrimSpace(part))
-		if _, ok := allowed[part]; !ok {
-			continue
-		}
-		if _, ok := seen[part]; ok {
-			continue
-		}
-		seen[part] = struct{}{}
-		result = append(result, part)
-	}
-	return strings.Join(result, ",")
+func normalizeHEVCCodecTags(tags []string) []string {
+	return filterUniqueAllowed(tags, allowedHEVCCodecTags)
 }
 
-func normalizeHEVCCodecTags(tags []string) []string {
-	allowed := map[string]struct{}{"hvc1": {}, "hev1": {}, "dvh1": {}, "dvhe": {}}
-	seen := make(map[string]struct{})
-	result := make([]string, 0, len(tags))
-	for _, tag := range tags {
-		tag = strings.ToLower(strings.TrimSpace(tag))
-		if _, ok := allowed[tag]; !ok {
+func filterUniqueAllowed(values []string, allowed map[string]struct{}) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, item := range values {
+		item = strings.ToLower(strings.TrimSpace(item))
+		if _, ok := allowed[item]; !ok {
 			continue
 		}
-		if _, ok := seen[tag]; ok {
+		if _, ok := seen[item]; ok {
 			continue
 		}
-		seen[tag] = struct{}{}
-		result = append(result, tag)
+		seen[item] = struct{}{}
+		result = append(result, item)
 	}
 	return result
 }
@@ -580,27 +561,17 @@ func (d *Emby) reportPlayback(ctx context.Context, method, itemID string, req em
 	if strings.TrimSpace(req.PlaySessionID) == "" {
 		return nil
 	}
-	position := req.PositionTicks
-	if position < 0 {
-		position = 0
-	}
-	volume := req.VolumeLevel
-	if volume < 0 {
-		volume = 0
-	} else if volume > 100 {
-		volume = 100
-	}
 	payload := embyPlaybackReport{
 		ItemID:              strings.TrimSpace(itemID),
 		MediaSourceID:       strings.TrimSpace(req.MediaSourceID),
 		PlaySessionID:       strings.TrimSpace(req.PlaySessionID),
-		PositionTicks:       position,
+		PositionTicks:       max(req.PositionTicks, 0),
 		AudioStreamIndex:    req.AudioStreamIndex,
 		SubtitleStreamIndex: req.SubtitleStreamIndex,
 		CanSeek:             true,
 		IsPaused:            req.IsPaused,
 		IsMuted:             req.IsMuted,
-		VolumeLevel:         volume,
+		VolumeLevel:         min(max(req.VolumeLevel, 0), 100),
 		PlayMethod:          normalizeEmbyPlayMethod(req.PlayMethod),
 		RepeatMode:          "RepeatNone",
 	}
@@ -778,17 +749,13 @@ func supportsExtractedSubtitle(stream embyMediaStream) bool {
 }
 
 func subtitleExtension(codec string) string {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "subrip":
+	switch normalized := strings.ToLower(strings.TrimSpace(codec)); normalized {
+	case "", "subrip":
 		return "srt"
 	case "webvtt":
 		return "vtt"
 	default:
-		codec = strings.ToLower(strings.TrimSpace(codec))
-		if codec == "" {
-			return "srt"
-		}
-		return codec
+		return normalized
 	}
 }
 
@@ -889,6 +856,4 @@ func playbackURLType(rawURL, fallbackContainer string) string {
 	return strings.ToLower(strings.TrimSpace(fallbackContainer))
 }
 
-var _ interface {
-	Other(context.Context, model.OtherArgs) (interface{}, error)
-} = (*Emby)(nil)
+var _ driver.Other = (*Emby)(nil)

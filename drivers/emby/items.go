@@ -23,9 +23,9 @@ func (d *Emby) getViews(ctx context.Context) ([]embyItem, error) {
 	return data.Items, nil
 }
 
-func (d *Emby) getItemDetail(ctx context.Context, fileID string) (*itemDetailResp, error) {
+func (d *Emby) getItemDetail(ctx context.Context, fileID string) (*embyItem, error) {
 	_, userID := d.auth()
-	var detail itemDetailResp
+	var detail embyItem
 	query := url.Values{}
 	query.Set("Fields", "Type,SeriesName,OriginalTitle,ParentIndexNumber,IndexNumber,MediaSources,MediaType,RunTimeTicks,UserData")
 	if err := d.getJSON(ctx, "/Users/"+userID+"/Items/"+fileID, query, &detail, "item detail"); err != nil {

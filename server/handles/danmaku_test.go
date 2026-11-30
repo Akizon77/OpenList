@@ -23,14 +23,14 @@ func TestFsDanmakuSearchRejectsDisabledFeature(t *testing.T) {
 	t.Cleanup(op.Cache.ClearAll)
 
 	recorder := httptest.NewRecorder()
-	context, _ := gin.CreateTestContext(recorder)
-	context.Request = httptest.NewRequest(
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(
 		http.MethodPost,
 		"/api/fs/danmaku/search",
 		strings.NewReader(`{"path":"/video.mp4"}`),
 	)
-	context.Request.Header.Set("Content-Type", "application/json")
-	FsDanmakuSearch(context)
+	c.Request.Header.Set("Content-Type", "application/json")
+	FsDanmakuSearch(c)
 
 	var response struct {
 		Code int `json:"code"`
@@ -52,22 +52,22 @@ func TestFsDanmakuSearchRejectsDisabledGuest(t *testing.T) {
 	t.Cleanup(op.Cache.ClearAll)
 
 	recorder := httptest.NewRecorder()
-	context, _ := gin.CreateTestContext(recorder)
-	context.Request = httptest.NewRequest(
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(
 		http.MethodPost,
 		"/api/fs/danmaku/search",
 		strings.NewReader(`{"path":"/video.mp4"}`),
 	)
-	context.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("Content-Type", "application/json")
 	guest := &model.User{
 		Role:     model.GUEST,
 		Disabled: true,
 		BasePath: "/",
 	}
-	context.Request = context.Request.WithContext(
-		contextWithUser(context.Request.Context(), guest),
+	c.Request = c.Request.WithContext(
+		contextWithUser(c.Request.Context(), guest),
 	)
-	FsDanmakuSearch(context)
+	FsDanmakuSearch(c)
 
 	var response struct {
 		Code int `json:"code"`
@@ -83,17 +83,17 @@ func TestFsDanmakuSearchRejectsDisabledGuest(t *testing.T) {
 func TestAuthorizeDanmakuPathRejectsPathTraversal(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
-	context, _ := gin.CreateTestContext(recorder)
-	context.Request = httptest.NewRequest(http.MethodPost, "/api/fs/danmaku/search", nil)
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/fs/danmaku/search", nil)
 	user := &model.User{
 		Role:     model.GENERAL,
 		BasePath: "/allowed",
 	}
-	context.Request = context.Request.WithContext(
-		contextWithUser(context.Request.Context(), user),
+	c.Request = c.Request.WithContext(
+		contextWithUser(c.Request.Context(), user),
 	)
 
-	if authorizeDanmakuPath(context, "../outside/video.mp4", "") {
+	if authorizeDanmakuPath(c, "../outside/video.mp4", "") {
 		t.Fatal("authorizeDanmakuPath() = true, want false")
 	}
 	var response struct {

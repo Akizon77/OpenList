@@ -13,21 +13,8 @@ var episodeCodeRegexp = regexp.MustCompile(`(?i)\bS\d{1,2}E\d{1,2}\b`)
 const (
 	embyPageSize         = 1000
 	embyResumeFolderID   = "emby-resume"
-	embyResumeFolderName = "\u7ee7\u7eed\u89c2\u770b"
+	embyResumeFolderName = "继续观看"
 )
-
-func (d *Emby) login(ctx context.Context) error {
-	d.authMu.Lock()
-	defer d.authMu.Unlock()
-
-	token, userID, err := d.authenticate(ctx)
-	if err != nil {
-		return err
-	}
-	d.token = token
-	d.userID = userID
-	return nil
-}
 
 func (d *Emby) getItems(ctx context.Context, parentID string) ([]embyItem, error) {
 	_, userID := d.auth()

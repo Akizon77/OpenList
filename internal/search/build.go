@@ -23,7 +23,8 @@ import (
 )
 
 var (
-	Quit = atomic.Pointer[chan struct{}]{}
+	Quit                 = atomic.Pointer[chan struct{}]{}
+	errBuildIndexStopped = stderrors.New("index build stopped")
 )
 
 func Running() bool {
@@ -40,15 +41,13 @@ func BuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth 
 	}
 	quit := make(chan struct{}, 1)
 	if !Quit.CompareAndSwap(nil, &quit) {
-		// other goroutine is running
 		return errs.BuildIndexIsRunning
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stopped := atomic.Bool{}
-	defer func() {
-		Quit.Store(nil)
-	}()
+	defer Quit.Store(nil)
+
+	var stopped atomic.Bool
 	go func() {
 		select {
 		case <-quit:
@@ -57,21 +56,19 @@ func BuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth 
 		case <-ctx.Done():
 		}
 	}()
-	stopRequested := func() bool {
-		return stopped.Load()
-	}
+
 	previousProgress := &model.IndexProgress{}
 	if count {
-		progress, err := Progress()
-		if err != nil {
+		if progress, err := Progress(); err != nil {
 			log.Warnf("failed to read previous index progress: %+v", err)
 		} else {
 			previousProgress = progress
 		}
 	}
+
 	var scannedCount uint64
 	existingIndexPreserved := true
-	lastProgressWrite := time.Time{}
+	var lastProgressWrite time.Time
 	writeRunningProgress := func(objCount uint64) {
 		if !count {
 			return
@@ -85,138 +82,136 @@ func BuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth 
 		})
 		lastProgressWrite = time.Now()
 	}
-	finish := func(indexedCount uint64, err error) {
+	finish := func(indexedCount uint64, err error) error {
 		if !count {
-			return
+			return err
 		}
 		WriteProgress(completedBuildProgress(previousProgress, indexedCount, scannedCount, existingIndexPreserved, time.Now(), err))
 		if err != nil {
 			log.Errorf("index build failed after scanning %d objects; existing index preserved: %t; error: %+v", scannedCount, existingIndexPreserved, err)
 		}
+		return err
 	}
+
 	admin, err := op.GetAdmin()
 	if err != nil {
-		finish(0, err)
-		return err
+		return finish(0, err)
 	}
 	if count {
 		writeRunningProgress(previousProgress.ObjCount)
 	}
+
+	walkCtx := context.WithValue(ctx, conf.UserKey, admin)
 	staged := make([]ObjWithParent, 0)
 	stagedPaths := make(map[string]struct{})
-	for _, indexPath := range indexPaths {
-		walkFn := func(indexPath string, info model.Obj) error {
-			if stopRequested() {
+	walkFn := func(objPath string, info model.Obj) error {
+		if stopped.Load() {
+			return filepath.SkipDir
+		}
+		for _, avoidPath := range ignorePaths {
+			if strings.HasPrefix(objPath, avoidPath) {
 				return filepath.SkipDir
 			}
-			for _, avoidPath := range ignorePaths {
-				if strings.HasPrefix(indexPath, avoidPath) {
-					return filepath.SkipDir
-				}
-			}
-			if storage, _, err := op.GetStorageAndActualPath(indexPath); err == nil {
-				if storage.GetStorage().DisableIndex {
-					return filepath.SkipDir
-				}
-			}
-			// ignore root
-			if indexPath == "/" {
-				return nil
-			}
-			if _, exists := stagedPaths[indexPath]; exists {
-				return nil
-			}
-			stagedPaths[indexPath] = struct{}{}
-			staged = append(staged, ObjWithParent{
-				Obj:    info,
-				Parent: path.Dir(indexPath),
-			})
-			scannedCount++
-			if scannedCount%100 == 0 && time.Since(lastProgressWrite) >= time.Second {
-				writeRunningProgress(previousProgress.ObjCount)
-			}
+		}
+		if storage, _, err := op.GetStorageAndActualPath(objPath); err == nil && storage.GetStorage().DisableIndex {
+			return filepath.SkipDir
+		}
+		if objPath == "/" {
 			return nil
 		}
+		if _, exists := stagedPaths[objPath]; exists {
+			return nil
+		}
+		stagedPaths[objPath] = struct{}{}
+		staged = append(staged, ObjWithParent{
+			Obj:    info,
+			Parent: path.Dir(objPath),
+		})
+		scannedCount++
+		if scannedCount%100 == 0 && time.Since(lastProgressWrite) >= time.Second {
+			writeRunningProgress(previousProgress.ObjCount)
+		}
+		return nil
+	}
+
+	for _, indexPath := range indexPaths {
+		if stopped.Load() {
+			return finish(0, errBuildIndexStopped)
+		}
 		if count && indexPath == "/" {
-			storages := op.GetAllStorages()
-			if len(storages) > 0 {
-				errs := make([]error, 0)
+			if storages := op.GetAllStorages(); len(storages) > 0 {
+				var walkErrs []error
 				for _, storage := range storages {
+					if stopped.Load() {
+						break
+					}
 					if storage.GetStorage().DisableIndex {
 						continue
 					}
 					mountPath := storage.GetStorage().MountPath
-					if err := fs.WalkStorageFS(context.WithValue(ctx, conf.UserKey, admin), storage, mountPath, maxDepth, walkFn); err != nil {
-						errs = append(errs, fmt.Errorf("storage %q (%s): %w", mountPath, storage.Config().Name, err))
+					if err := fs.WalkStorageFS(walkCtx, storage, mountPath, maxDepth, walkFn); err != nil {
+						if stopped.Load() {
+							break
+						}
+						walkErrs = append(walkErrs, fmt.Errorf("storage %q (%s): %w", mountPath, storage.Config().Name, err))
 						log.Errorf("index storage %q (%s) failed after scanning %d objects: %+v", mountPath, storage.Config().Name, scannedCount, err)
 					}
 				}
-				if len(errs) > 0 {
-					err = stderrors.Join(errs...)
-					finish(0, err)
-					return err
+				if stopped.Load() {
+					return finish(0, errBuildIndexStopped)
+				}
+				if len(walkErrs) > 0 {
+					return finish(0, stderrors.Join(walkErrs...))
 				}
 				writeRunningProgress(previousProgress.ObjCount)
 				continue
 			}
 		}
+
 		fi, err := fs.Get(ctx, indexPath, &fs.GetArgs{})
 		if err != nil {
-			if stopRequested() {
-				err = fmt.Errorf("index build stopped")
-			} else {
-				err = fmt.Errorf("get index path %s: %w", indexPath, err)
+			if stopped.Load() {
+				return finish(0, errBuildIndexStopped)
 			}
-			finish(0, err)
-			return err
+			return finish(0, fmt.Errorf("get index path %s: %w", indexPath, err))
 		}
 		// TODO: run walkFS concurrently
-		err = fs.WalkFS(context.WithValue(ctx, conf.UserKey, admin), maxDepth, indexPath, fi, walkFn)
-		if err != nil {
-			if stopRequested() {
-				err = fmt.Errorf("index build stopped")
-			} else {
-				err = fmt.Errorf("walk index path %s: %w", indexPath, err)
+		if err := fs.WalkFS(walkCtx, maxDepth, indexPath, fi, walkFn); err != nil {
+			if stopped.Load() {
+				return finish(0, errBuildIndexStopped)
 			}
-			finish(0, err)
-			return err
+			return finish(0, fmt.Errorf("walk index path %s: %w", indexPath, err))
 		}
-		if stopRequested() {
-			err = fmt.Errorf("index build stopped")
-			finish(0, err)
-			return err
+		if stopped.Load() {
+			return finish(0, errBuildIndexStopped)
 		}
 		writeRunningProgress(previousProgress.ObjCount)
 	}
+
 	// Replace existing entries only after every storage walk has succeeded.
 	if count {
 		existingIndexPreserved = false
-		if err = Clear(ctx); err != nil {
-			finish(0, err)
-			return err
+		if err := Clear(ctx); err != nil {
+			return finish(0, err)
 		}
 		writeRunningProgress(0)
 	} else {
 		for _, indexPath := range indexPaths {
-			if err = Del(ctx, indexPath); err != nil {
+			if err := Del(ctx, indexPath); err != nil {
 				return fmt.Errorf("delete old index on %s: %w", indexPath, err)
 			}
 		}
 	}
+
 	for start := 0; start < len(staged); start += searchBatchSize {
-		end := start + searchBatchSize
-		if end > len(staged) {
-			end = len(staged)
-		}
-		if err = BatchIndex(ctx, staged[start:end]); err != nil {
-			finish(uint64(start), err)
-			return err
+		end := min(start+searchBatchSize, len(staged))
+		if err := BatchIndex(ctx, staged[start:end]); err != nil {
+			return finish(uint64(start), err)
 		}
 		writeRunningProgress(uint64(end))
 	}
 	log.Infof("success build index, count: %d", len(staged))
-	finish(uint64(len(staged)), nil)
-	return nil
+	return finish(uint64(len(staged)), nil)
 }
 
 func Del(ctx context.Context, prefix string) error {

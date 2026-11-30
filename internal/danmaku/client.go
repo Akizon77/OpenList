@@ -140,7 +140,6 @@ func (c *Client) Comments(ctx context.Context, episodeID int64) (CommentsResult,
 		var wg sync.WaitGroup
 		var mu sync.Mutex
 		for i, source := range sources {
-			i, source := i, source
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -202,14 +201,14 @@ func (c *Client) getJSON(ctx context.Context, endpoint string, params url.Values
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("read danmaku upstream response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("danmaku upstream returned status %d: %s", resp.StatusCode, responseSnippet(body))
 	}
-	if len(body) == maxResponseBytes {
+	if len(body) > maxResponseBytes {
 		return fmt.Errorf("danmaku upstream response is too large")
 	}
 	if err := json.Unmarshal(body, out); err != nil {
@@ -238,10 +237,11 @@ func (c *Client) endpointURL(endpoint string, params url.Values) (string, error)
 func responseSnippet(body []byte) string {
 	const limit = 512
 	snippet := strings.TrimSpace(string(body))
-	if len(snippet) <= limit {
+	runes := []rune(snippet)
+	if len(runes) <= limit {
 		return snippet
 	}
-	return snippet[:limit]
+	return string(runes[:limit])
 }
 
 func decodeRelatedSources(raws []json.RawMessage) []string {

@@ -61,7 +61,6 @@ func (d *Emby) Init(ctx context.Context) error {
 		return err
 	}
 
-	d.saveAuth()
 	op.MustSaveDriverStorage(d)
 	return nil
 }
@@ -119,63 +118,8 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 			}
 		}
 
-		name := strings.TrimSpace(it.Name)
 		id := strings.TrimSpace(it.ID)
-		displayName := name
-		if name != "" && id != "" {
-			if it.IsFolder {
-				displayName = fmt.Sprintf("%s (ID%s)", name, id)
-			} else {
-				ext := embyItemExtension(it)
-
-				base := name
-				if nameExt := path.Ext(name); strings.EqualFold(nameExt, ext) || strings.EqualFold(nameExt, ".strm") {
-					base = strings.TrimSpace(strings.TrimSuffix(name, nameExt))
-				}
-				episodeCode := ""
-				if m := episodeCodeRegexp.FindString(base); m != "" {
-					episodeCode = strings.ToUpper(m)
-				} else if it.ParentIndex != nil && it.IndexNumber != nil && *it.ParentIndex > 0 && *it.IndexNumber > 0 {
-					episodeCode = fmt.Sprintf("S%02dE%02d", *it.ParentIndex, *it.IndexNumber)
-				}
-
-				title := strings.TrimSpace(base)
-				if episodeCode != "" {
-					title = strings.TrimSpace(episodeCodeRegexp.ReplaceAllString(title, ""))
-					title = strings.TrimSpace(strings.Trim(title, "-_:[]() "))
-				}
-
-				series := strings.TrimSpace(it.SeriesName)
-				if series == "" && episodeCode != "" {
-					if idx := strings.Index(title, " - "); idx > 0 {
-						series = strings.TrimSpace(title[:idx])
-						title = strings.TrimSpace(title[idx+3:])
-					}
-				}
-
-				core := title
-				if series != "" {
-					if title == "" || strings.EqualFold(series, title) {
-						core = series
-					} else {
-						core = series + " " + title
-					}
-				}
-				if core == "" {
-					core = base
-				}
-
-				if episodeCode != "" {
-					core = fmt.Sprintf("%s - [%s]", core, episodeCode)
-				}
-				if ext == "" {
-					displayName = fmt.Sprintf("%s (ID%s)", core, id)
-				} else {
-					displayName = fmt.Sprintf("%s (ID%s)%s", core, id, ext)
-				}
-			}
-		}
-
+		displayName := formatItemDisplayName(it)
 		obj := &model.Object{
 			ID:       id,
 			Name:     displayName,
@@ -188,13 +132,66 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 			obj.Size = 0
 		}
 		objs = append(objs, obj)
-		sidecars, sidecarErr := d.sidecarObjects(it, parentPath, displayName, obj)
-		if sidecarErr != nil {
-			return nil, sidecarErr
-		}
-		objs = append(objs, sidecars...)
+		objs = append(objs, d.sidecarObjects(it, parentPath, displayName, modified)...)
 	}
 	return objs, nil
+}
+
+func formatItemDisplayName(it embyItem) string {
+	name := strings.TrimSpace(it.Name)
+	id := strings.TrimSpace(it.ID)
+	if name == "" || id == "" {
+		return name
+	}
+	if it.IsFolder {
+		return fmt.Sprintf("%s (ID%s)", name, id)
+	}
+
+	ext := embyItemExtension(it)
+	base := name
+	if nameExt := path.Ext(name); strings.EqualFold(nameExt, ext) || strings.EqualFold(nameExt, ".strm") {
+		base = strings.TrimSpace(strings.TrimSuffix(name, nameExt))
+	}
+
+	episodeCode := ""
+	if m := episodeCodeRegexp.FindString(base); m != "" {
+		episodeCode = strings.ToUpper(m)
+	} else if it.ParentIndex != nil && it.IndexNumber != nil && *it.ParentIndex > 0 && *it.IndexNumber > 0 {
+		episodeCode = fmt.Sprintf("S%02dE%02d", *it.ParentIndex, *it.IndexNumber)
+	}
+
+	title := strings.TrimSpace(base)
+	if episodeCode != "" {
+		title = strings.TrimSpace(episodeCodeRegexp.ReplaceAllString(title, ""))
+		title = strings.TrimSpace(strings.Trim(title, "-_:[]() "))
+	}
+
+	series := strings.TrimSpace(it.SeriesName)
+	if series == "" && episodeCode != "" {
+		if before, after, ok := strings.Cut(title, " - "); ok && before != "" {
+			series = strings.TrimSpace(before)
+			title = strings.TrimSpace(after)
+		}
+	}
+
+	core := title
+	if series != "" {
+		if title == "" || strings.EqualFold(series, title) {
+			core = series
+		} else {
+			core = series + " " + title
+		}
+	}
+	if core == "" {
+		core = base
+	}
+	if episodeCode != "" {
+		core = fmt.Sprintf("%s - [%s]", core, episodeCode)
+	}
+	if ext == "" {
+		return fmt.Sprintf("%s (ID%s)", core, id)
+	}
+	return fmt.Sprintf("%s (ID%s)%s", core, id, ext)
 }
 
 func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
@@ -217,26 +214,19 @@ func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*
 		return nil, fmt.Errorf("invalid file id")
 	}
 
-	u, err := url.Parse(d.URL)
-	if err != nil {
-		return nil, err
-	}
-	linkMethod := strings.ToLower(strings.TrimSpace(d.LinkMethod))
-	useDownload := linkMethod == "download"
-
-	if useDownload {
-		token, _ := d.auth()
-		u.Path = path.Join(u.Path, "/Items", fileID, "Download")
-		q := u.Query()
-		q.Set("api_key", token)
-		u.RawQuery = q.Encode()
+	var (
+		linkURL string
+		err     error
+	)
+	if strings.EqualFold(strings.TrimSpace(d.LinkMethod), "download") {
+		linkURL, err = d.buildAuthenticatedURL(path.Join("/Items", fileID, "Download"), nil)
 	} else {
-		detail, err := d.getItemDetail(ctx, fileID)
-		if err != nil {
-			return nil, err
+		detail, detailErr := d.getItemDetail(ctx, fileID)
+		if detailErr != nil {
+			return nil, detailErr
 		}
 
-		streamPath := ""
+		var streamPath string
 		switch strings.ToLower(strings.TrimSpace(detail.MediaType)) {
 		case "video":
 			streamPath = "Videos"
@@ -247,24 +237,22 @@ func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*
 		}
 
 		mediaSourceID, mediaContainer := selectMediaSource(detail.MediaSources)
+		endpoint := path.Join("/", streamPath, fileID, "stream")
 		if mediaContainer != "" {
-			u.Path = path.Join(u.Path, "/"+streamPath, fileID, "stream."+mediaContainer)
-		} else {
-			u.Path = path.Join(u.Path, "/"+streamPath, fileID, "stream")
+			endpoint += "." + mediaContainer
 		}
-
-		token, _ := d.auth()
-		q := u.Query()
-		q.Set("api_key", token)
+		query := url.Values{"Static": {"true"}}
 		if mediaSourceID != "" {
-			q.Set("MediaSourceId", mediaSourceID)
+			query.Set("MediaSourceId", mediaSourceID)
 		}
-		q.Set("Static", "true")
-		u.RawQuery = q.Encode()
+		linkURL, err = d.buildAuthenticatedURL(endpoint, query)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	return &model.Link{
-		URL:                    u.String(),
+		URL:                    linkURL,
 		Header:                 embyProxyHeaders(embyDeviceID),
 		RequestHeaderAllowlist: embyProxyRequestHeaders,
 	}, nil

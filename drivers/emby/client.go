@@ -45,24 +45,21 @@ type embyHTTPError struct {
 }
 
 func (e *embyHTTPError) Error() string {
-	message := fmt.Sprintf("emby %s failed: target=%s", e.action, e.target)
+	var b strings.Builder
+	fmt.Fprintf(&b, "emby %s failed: target=%s", e.action, e.target)
 	if e.statusCode > 0 {
-		message += fmt.Sprintf(" status=%d", e.statusCode)
+		fmt.Fprintf(&b, " status=%d", e.statusCode)
 	}
 	if e.contentType != "" {
-		message += fmt.Sprintf(" content_type=%q", e.contentType)
+		fmt.Fprintf(&b, " content_type=%q", e.contentType)
 	}
 	if e.cause != nil {
-		message += fmt.Sprintf(" error=%q", e.cause.Error())
+		fmt.Fprintf(&b, " error=%q", e.cause.Error())
 	}
 	if e.body != "" {
-		message += fmt.Sprintf(" body=%q", e.body)
+		fmt.Fprintf(&b, " body=%q", e.body)
 	}
-	return message
-}
-
-func (e *embyHTTPError) unauthorized() bool {
-	return e.statusCode == http.StatusUnauthorized
+	return b.String()
 }
 
 func (e *embyHTTPError) Unwrap() error {
@@ -83,8 +80,9 @@ func (d *Emby) requestJSON(ctx context.Context, method, endpoint string, query u
 	if err == nil {
 		return nil
 	}
-	requestErr, ok := err.(*embyHTTPError)
-	if !ok || !requestErr.unauthorized() || strings.TrimSpace(d.Username) == "" || strings.TrimSpace(d.Password) == "" {
+	var requestErr *embyHTTPError
+	if !errors.As(err, &requestErr) || requestErr.statusCode != http.StatusUnauthorized ||
+		strings.TrimSpace(d.Username) == "" || strings.TrimSpace(d.Password) == "" {
 		return err
 	}
 
@@ -161,7 +159,7 @@ func (d *Emby) doJSONRequest(ctx context.Context, method, endpoint string, query
 
 		if attempt < embyMaxAttempts {
 			delay := embyRetryDelay(attempt, retryAfter)
-			logEmbyRetry(action, target, attempt, delay, lastErr)
+			log.WithError(lastErr).Warnf("emby %s transient failure for %s (attempt %d/%d), retrying in %s", action, target, attempt, embyMaxAttempts, delay)
 			if err := waitEmbyRetry(ctx, delay); err != nil {
 				return fmt.Errorf("%v; retry wait failed: %w", lastErr, err)
 			}
@@ -177,12 +175,7 @@ func decodeEmbyResponse(resp *http.Response, out any, action, target string) *em
 		if out == nil {
 			return nil
 		}
-		if !json.Valid(body) {
-			err = fmt.Errorf("invalid JSON response")
-		} else {
-			err = json.Unmarshal(body, out)
-		}
-		if err == nil {
+		if err = json.Unmarshal(body, out); err == nil {
 			return nil
 		}
 	}
@@ -251,8 +244,4 @@ func waitEmbyRetry(ctx context.Context, delay time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
-}
-
-func logEmbyRetry(action, target string, attempt int, delay time.Duration, err error) {
-	log.WithError(err).Warnf("emby %s transient failure for %s (attempt %d/%d), retrying in %s", action, target, attempt, embyMaxAttempts, delay)
 }

@@ -35,11 +35,6 @@ type embyItem struct {
 	UserData      embyUserData      `json:"UserData"`
 }
 
-type itemDetailResp struct {
-	embyItem
-	MediaSources []embyMediaSource `json:"MediaSources"`
-}
-
 type embyMediaSource struct {
 	ID                         string            `json:"Id"`
 	Name                       string            `json:"Name"`

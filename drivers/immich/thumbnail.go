@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/sign"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
@@ -19,8 +20,14 @@ import (
 )
 
 func (d *Immich) setThumbnails(ctx context.Context, objects []*Object, reqPath string) {
+	apiURL := common.GetApiUrl(ctx)
+	shareBase, hasShareBase := ctx.Value(conf.ThumbnailBaseURLKey).(*url.URL)
 	for _, obj := range objects {
 		if obj.AssetType != "IMAGE" && obj.AssetType != "VIDEO" {
+			continue
+		}
+		if hasShareBase {
+			obj.Thumbnail.Thumbnail = apiURL + shareBase.JoinPath(url.PathEscape(obj.Name)).String()
 			continue
 		}
 		filePath := path.Join(reqPath, obj.Name)
@@ -28,7 +35,7 @@ func (d *Immich) setThumbnails(ctx context.Context, objects []*Object, reqPath s
 			filePath = utils.GetFullPath(d.MountPath, obj.Path)
 		}
 		obj.Thumbnail.Thumbnail = fmt.Sprintf("%s/p%s?type=thumb&sign=%s",
-			common.GetApiUrl(ctx), utils.EncodePath(filePath, true), sign.Sign(filePath))
+			apiURL, utils.EncodePath(filePath, true), sign.Sign(filePath))
 	}
 }
 
@@ -56,12 +63,9 @@ func (d *Immich) thumbnailLink(ctx context.Context, assetID string) (*model.Link
 	if len(data) == 0 || len(data) > maxThumbnailSize {
 		return nil, fmt.Errorf("immich thumbnail has an invalid size: %d", len(data))
 	}
-	contentType := resp.Header().Get("Content-Type")
-	if !strings.HasPrefix(contentType, "image/") {
+	contentType := strings.TrimSpace(resp.Header().Get("Content-Type"))
+	if contentType == "" {
 		contentType = http.DetectContentType(data)
-	}
-	if !strings.HasPrefix(contentType, "image/") {
-		return nil, fmt.Errorf("immich thumbnail has an invalid content type: %s", contentType)
 	}
 
 	size := int64(len(data))

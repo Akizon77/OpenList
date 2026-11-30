@@ -64,23 +64,23 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 		episode = nil
 	}
 
-	titleCandidates := titleCandidates(media, parsedMedia.Query, manual, isMovie)
+	candidates := titleCandidates(media, parsedMedia.Query, manual, isMovie)
 	result := &SearchResult{
-		SuggestedQuery: suggestedQuery(media, parsedMedia.Query, season, episode, isMovie),
-		SeasonNumber:   cloneIntPointer(season),
-		EpisodeNumber:  cloneIntPointer(episode),
+		SuggestedQuery: suggestedQuery(candidates, season, episode),
+		SeasonNumber:   season,
+		EpisodeNumber:  episode,
 		Status:         MatchStatusNotFound,
 		Candidates:     []AnimeCandidate{},
 	}
 	if manual.Query != "" {
 		result.SuggestedQuery = strings.TrimSpace(input.Query)
 	}
-	if len(titleCandidates) == 0 {
+	if len(candidates) == 0 {
 		return result, nil
 	}
 
 	seenTitles := make(map[string]struct{})
-	for index, title := range titleCandidates {
+	for index, title := range candidates {
 		normalizedTitle := strings.TrimSpace(title)
 		key := strings.ToLower(normalizedTitle)
 		if normalizedTitle == "" {
@@ -126,27 +126,15 @@ func titleCandidates(media *MediaMetadata, parsedQuery string, manual parsedName
 	return candidates
 }
 
-func suggestedQuery(media *MediaMetadata, parsedQuery string, season, episode *int, isMovie bool) string {
-	code := FormatEpisodeCode(season, episode)
+func suggestedQuery(candidates []string, season, episode *int) string {
 	var title string
-	if isMovie {
-		title = strings.TrimSpace(media.Name)
-		if title == "" {
-			title = strings.TrimSpace(media.OriginalTitle)
-		}
-	} else {
-		title = strings.TrimSpace(media.SeriesName)
-		if title == "" {
-			title = strings.TrimSpace(media.OriginalTitle)
-		}
-		if title == "" {
-			title = strings.TrimSpace(media.Name)
+	for _, candidate := range candidates {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			title = trimmed
+			break
 		}
 	}
-	if title == "" {
-		title = parsedQuery
-	}
-	if code != "" {
+	if code := FormatEpisodeCode(season, episode); code != "" {
 		title += " " + code
 	}
 	return strings.TrimSpace(title)
@@ -268,7 +256,6 @@ func normalizeMatchTitle(value string) string {
 }
 
 func stripSeasonSuffix(value string) string {
-	value = chineseSeasonPattern.ReplaceAllString(value, " ")
 	for _, pattern := range candidateSeasonPatterns {
 		value = pattern.ReplaceAllString(value, " ")
 	}
@@ -359,12 +346,4 @@ func firstInt(values ...*int) *int {
 		}
 	}
 	return nil
-}
-
-func cloneIntPointer(value *int) *int {
-	if value == nil {
-		return nil
-	}
-	copied := *value
-	return &copied
 }

@@ -44,6 +44,21 @@ func (d *Emby) authenticate(ctx context.Context) (string, string, error) {
 	return strings.TrimSpace(data.AccessToken), strings.TrimSpace(data.User.ID), nil
 }
 
+func (d *Emby) login(ctx context.Context) error {
+	d.authMu.Lock()
+	defer d.authMu.Unlock()
+
+	token, userID, err := d.authenticate(ctx)
+	if err != nil {
+		return err
+	}
+	d.token = token
+	d.userID = userID
+	d.ApiKey = token
+	d.UserID = userID
+	return nil
+}
+
 func (d *Emby) relogin(ctx context.Context, staleToken string) error {
 	d.authMu.Lock()
 	defer d.authMu.Unlock()
@@ -74,10 +89,4 @@ func (d *Emby) setAuth(token, userID string) {
 	d.token = token
 	d.userID = userID
 	d.authMu.Unlock()
-}
-
-func (d *Emby) saveAuth() {
-	token, userID := d.auth()
-	d.ApiKey = token
-	d.UserID = userID
 }

@@ -73,6 +73,10 @@ func TestParseNameDoesNotTreatResolutionAsEpisode(t *testing.T) {
 	}
 }
 
+func intPointerValue(value int) *int {
+	return &value
+}
+
 func assertOptionalInt(t *testing.T, name string, got, want *int) {
 	t.Helper()
 	if got == nil || want == nil {

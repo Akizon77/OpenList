@@ -1,12 +1,12 @@
 package handles
 
 import (
+	"errors"
 	"net/http"
 	"path"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/emby"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
-	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
@@ -34,7 +34,8 @@ func EmbyProxy(c *gin.Context) {
 	response, err := d.OpenProxyResource(c.Request, rawPath, c.Query("resource"))
 	if err != nil {
 		status := http.StatusBadGateway
-		if upstreamStatus, ok := errs.UnwrapOrSelf(err).(net.HttpStatusCodeError); ok {
+		var upstreamStatus net.HttpStatusCodeError
+		if errors.As(err, &upstreamStatus) {
 			status = int(upstreamStatus)
 		}
 		common.ErrorPage(c, err, status)

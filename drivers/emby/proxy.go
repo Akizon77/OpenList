@@ -94,7 +94,7 @@ func (d *Emby) OpenProxyResource(request *http.Request, requestPath, encoded str
 		query.Set("api_key", token)
 		target.RawQuery = query.Encode()
 	}
-	header := internalnet.ProcessHeader(request.Header, embyProxyHeaders(resource.DeviceID), embyProxyRequestHeaders)
+	header := internalnet.ProcessHeaderWithAllowlist(request.Header, embyProxyHeaders(resource.DeviceID), embyProxyRequestHeaders)
 	method := request.Method
 	if resource.Playlist {
 		// A rewritten playlist has its own length and must not reuse upstream ranges or validators.

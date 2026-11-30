@@ -34,9 +34,9 @@ func (d *Immich) GetAddition() driver.Additional {
 func (d *Immich) Init(ctx context.Context) error {
 	d.Endpoint = strings.TrimRight(strings.TrimSpace(d.Endpoint), "/")
 	endpoint, err := url.Parse(d.Endpoint)
-	if err != nil || endpoint.Host == "" || endpoint.Scheme != "http" && endpoint.Scheme != "https" ||
-		endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" || endpoint.User != nil {
-		return fmt.Errorf("endpoint must be an HTTP(S) Immich server URL without credentials, query or fragment")
+	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") ||
+		endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" {
+		return fmt.Errorf("invalid Immich endpoint URL")
 	}
 	if !strings.HasSuffix(endpoint.Path, "/api") {
 		d.Endpoint += "/api"
@@ -188,20 +188,17 @@ func (d *Immich) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
 }
 
 func (d *Immich) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
-	// Do not return NotSupport here: it enables the generic download/upload fallback.
+	// Never return errs.NotSupport here: op.Copy treats it as a trigger for download+upload fallback.
 	if srcObj.IsDir() {
 		return fmt.Errorf("copying albums is not supported")
 	}
 	asset, err := sourceAsset(srcObj)
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid source asset")
 	}
 	dstID, err := destinationID(dstDir)
-	if err != nil {
-		return err
-	}
-	if dstID == unassignedID {
-		return fmt.Errorf("copying to assets not in an album is not supported")
+	if err != nil || dstID == unassignedID {
+		return fmt.Errorf("assets can only be copied into an album")
 	}
 	_, err = d.albumAsset(ctx, http.MethodPut, dstID, asset.ID)
 	return err

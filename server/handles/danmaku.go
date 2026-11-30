@@ -33,7 +33,7 @@ type DanmakuCommentsReq struct {
 }
 
 func FsDanmakuSearch(c *gin.Context) {
-	if !danmakuEnabled(c) {
+	if !requireDanmakuEnabled(c) {
 		return
 	}
 	var req DanmakuSearchReq
@@ -41,20 +41,21 @@ func FsDanmakuSearch(c *gin.Context) {
 		common.ErrorResp(c, err, 400)
 		return
 	}
+	req.Path = strings.TrimSpace(req.Path)
 	req.Query = strings.TrimSpace(req.Query)
 	if utf8.RuneCountInString(req.Query) > 256 {
 		common.ErrorStrResp(c, "danmaku query is too long", 400)
 		return
 	}
-	if ok := authorizeDanmakuPath(c, req.Path, req.Password); !ok {
+	if !authorizeDanmakuPath(c, req.Path, req.Password) {
 		return
 	}
 	if req.Media == nil {
 		req.Media = &danmaku.MediaMetadata{}
 	}
 	if strings.TrimSpace(req.Media.Name) == "" {
-		req.Media.Name = stdpath.Base(strings.TrimSpace(req.Path))
-		req.Media.ParentName = stdpath.Base(stdpath.Dir(strings.TrimSpace(req.Path)))
+		req.Media.Name = stdpath.Base(req.Path)
+		req.Media.ParentName = stdpath.Base(stdpath.Dir(req.Path))
 	}
 	service, err := newDanmakuService()
 	if err != nil {
@@ -73,7 +74,7 @@ func FsDanmakuSearch(c *gin.Context) {
 }
 
 func FsDanmakuComments(c *gin.Context) {
-	if !danmakuEnabled(c) {
+	if !requireDanmakuEnabled(c) {
 		return
 	}
 	var req DanmakuCommentsReq
@@ -85,7 +86,7 @@ func FsDanmakuComments(c *gin.Context) {
 		common.ErrorStrResp(c, "invalid episode id", 400)
 		return
 	}
-	if ok := authorizeDanmakuPath(c, req.Path, req.Password); !ok {
+	if !authorizeDanmakuPath(c, req.Path, req.Password) {
 		return
 	}
 	service, err := newDanmakuService()
@@ -101,7 +102,7 @@ func FsDanmakuComments(c *gin.Context) {
 	common.SuccessResp(c, result)
 }
 
-func danmakuEnabled(c *gin.Context) bool {
+func requireDanmakuEnabled(c *gin.Context) bool {
 	if setting.GetBool(conf.DanmakuEnabled) {
 		return true
 	}
@@ -134,7 +135,8 @@ func authorizeDanmakuPath(c *gin.Context, reqPath, reqPassword string) bool {
 			return false
 		}
 		_, obj, err := sharing.Get(c.Request.Context(), sid, sharedPath, model.SharingListArgs{
-			Pwd: reqPassword,
+			Pwd:      reqPassword,
+			ClientIP: c.ClientIP(),
 		})
 		if dealError(c, err) {
 			return false

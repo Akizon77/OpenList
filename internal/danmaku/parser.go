@@ -26,6 +26,10 @@ var (
 		`10bit|8bit|hi10p|hdr(?:10)?|dolby[ ._-]?vision|dv` +
 		`)$`)
 	noisePhrasePattern = regexp.MustCompile(`(?i)(?:^|[\s._\-])(?:web[-_.]?dl|webrip|bluray|bdrip|brrip|dvdrip|hdtv|remux)(?:$|[\s._\-])`)
+	chineseDigits      = map[rune]int{
+		'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
+		'五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+	}
 )
 
 func ParseName(name, parentName string) parsedName {
@@ -53,16 +57,20 @@ func ParseName(name, parentName string) parsedName {
 func ParseQuery(query string) parsedName {
 	query = strings.TrimSpace(query)
 	season, episode := parseSeasonEpisode(query)
-	query = seasonEpisodePattern.ReplaceAllString(query, " ")
-	query = chineseSeasonPattern.ReplaceAllString(query, " ")
-	query = chineseEpisodePattern.ReplaceAllString(query, " ")
-	query = episodeWordPattern.ReplaceAllString(query, " ")
-	query = seasonWordPattern.ReplaceAllString(query, " ")
 	return parsedName{
-		Query:         normalizeQuery(query),
+		Query:         normalizeQuery(stripEpisodeTags(query)),
 		SeasonNumber:  season,
 		EpisodeNumber: episode,
 	}
+}
+
+func stripEpisodeTags(value string) string {
+	value = seasonEpisodePattern.ReplaceAllString(value, " ")
+	value = chineseSeasonPattern.ReplaceAllString(value, " ")
+	value = chineseEpisodePattern.ReplaceAllString(value, " ")
+	value = episodeWordPattern.ReplaceAllString(value, " ")
+	value = seasonWordPattern.ReplaceAllString(value, " ")
+	return value
 }
 
 func FormatEpisodeCode(season, episode *int) string {
@@ -114,11 +122,7 @@ func parseSeasonEpisode(value string) (*int, *int) {
 
 func cleanQuery(value string) string {
 	value = embyIDPattern.ReplaceAllString(strings.TrimSpace(value), "")
-	value = seasonEpisodePattern.ReplaceAllString(value, " ")
-	value = chineseSeasonPattern.ReplaceAllString(value, " ")
-	value = chineseEpisodePattern.ReplaceAllString(value, " ")
-	value = episodeWordPattern.ReplaceAllString(value, " ")
-	value = seasonWordPattern.ReplaceAllString(value, " ")
+	value = stripEpisodeTags(value)
 	value = noisePhrasePattern.ReplaceAllString(value, " ")
 	if _, episode := parseSeasonEpisode(value); episode != nil {
 		value = stripTrailingEpisode(value)
@@ -184,17 +188,9 @@ func intPointer(value string) *int {
 	return &number
 }
 
-func intPointerValue(value int) *int {
-	return &value
-}
-
 func chineseNumberPointer(value string) *int {
 	if number, err := strconv.Atoi(value); err == nil {
 		return &number
-	}
-	digits := map[rune]int{
-		'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
-		'五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
 	}
 	total := 0
 	current := 0
@@ -213,7 +209,7 @@ func chineseNumberPointer(value string) *int {
 			total += current * 10
 			current = 0
 		default:
-			digit, ok := digits[r]
+			digit, ok := chineseDigits[r]
 			if !ok {
 				return nil
 			}

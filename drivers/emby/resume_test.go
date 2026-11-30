@@ -153,11 +153,9 @@ func TestResumeItemsBackfillLastPlayedDatesSequentially(t *testing.T) {
 			if r.URL.Path == "/Users/test-user/Items/item-2" {
 				lastPlayed = "2026-09-14T10:28:06Z"
 			}
-			_ = json.NewEncoder(w).Encode(itemDetailResp{
-				embyItem: embyItem{
-					ID:       strings.TrimPrefix(r.URL.Path, "/Users/test-user/Items/"),
-					UserData: embyUserData{LastPlayedDate: lastPlayed},
-				},
+			_ = json.NewEncoder(w).Encode(embyItem{
+				ID:       strings.TrimPrefix(r.URL.Path, "/Users/test-user/Items/"),
+				UserData: embyUserData{LastPlayedDate: lastPlayed},
 			})
 		default:
 			t.Errorf("unexpected endpoint: %s", r.URL.Path)
@@ -197,8 +195,9 @@ func TestPlaybackStopRefreshesResumeDirectory(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(listResp{Items: items, TotalRecordCount: intPointer(len(items))})
 		case "/Users/test-user/Items/item-1":
-			_ = json.NewEncoder(w).Encode(itemDetailResp{
-				embyItem: embyItem{ID: "item-1", UserData: embyUserData{LastPlayedDate: "2026-09-15T12:34:56Z"}},
+			_ = json.NewEncoder(w).Encode(embyItem{
+				ID:       "item-1",
+				UserData: embyUserData{LastPlayedDate: "2026-09-15T12:34:56Z"},
 			})
 		case "/Sessions/Playing/Stopped":
 			stopped = true

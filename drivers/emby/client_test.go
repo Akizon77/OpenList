@@ -96,7 +96,7 @@ func TestDecodeEmbyResponse(t *testing.T) {
 		{name: "JSON", status: 200, body: `{"Id":"item"}`},
 		{name: "empty acknowledgement", status: 204, discard: true},
 		{name: "non-JSON acknowledgement", status: 200, body: "OK", discard: true},
-		{name: "invalid JSON", status: 200, body: "<html>", wantError: "invalid JSON response", wantCause: true},
+		{name: "invalid JSON", status: 200, body: "<html>", wantError: "invalid character", wantCause: true},
 		{name: "wrong field type", status: 200, body: `{"Id":1}`, wantError: "cannot unmarshal", wantCause: true},
 		{name: "unauthorized", status: 401, body: "denied", wantError: "status=401"},
 		{name: "discard still checks status", status: 403, discard: true, wantError: "status=403"},

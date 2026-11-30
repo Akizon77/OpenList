@@ -9,7 +9,7 @@ import (
 const (
 	rootID         = "root"
 	unassignedID   = "unassigned"
-	unassignedName = "\u672a\u6dfb\u52a0\u5230\u76f8\u518c"
+	unassignedName = "未添加到相册"
 )
 
 type Object struct {
