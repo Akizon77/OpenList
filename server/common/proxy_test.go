@@ -74,8 +74,13 @@ func TestEmbyHeadersAcrossProxyModes(t *testing.T) {
 						if r.UserAgent() != "Mahiro Client/0.0.1" {
 							t.Errorf("upstream user agent = %q", r.UserAgent())
 						}
-					} else if mode != "range" && r.Header.Get("Origin") != "https://browser.test" {
-						t.Error("other driver's forwarding policy changed")
+					} else {
+						if got := r.Header.Get("Origin"); got != "" {
+							t.Errorf("unsafe Origin header was forwarded: %q", got)
+						}
+						if got := r.Header.Get("Sec-Fetch-Site"); mode != "range" && got != "cross-site" {
+							t.Errorf("header outside the blocklist was not forwarded: %q", got)
+						}
 					}
 					http.ServeContent(w, r, "movie.mp4", time.Unix(100, 0), strings.NewReader("01234567"))
 				}))
