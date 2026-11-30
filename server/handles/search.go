@@ -43,11 +43,15 @@ func Search(c *gin.Context) {
 		common.ErrorResp(c, err, 400)
 		return
 	}
-	nodes, total, err := search.SearchFiltered(c, req.SearchReq, func(node model.SearchNode) bool {
+	nodes, total, err := search.SearchFiltered(c.Request.Context(), req.SearchReq, func(node model.SearchNode) bool {
 		return isSearchNodeAccessible(user, node, req.Password, op.GetNearestMeta)
 	})
 	if err != nil {
-		common.ErrorResp(c, err, 500)
+		code := 500
+		if errors.Is(err, errs.SearchNotAvailable) {
+			code = 404
+		}
+		common.ErrorResp(c, err, code)
 		return
 	}
 	common.SuccessResp(c, common.PageResp{

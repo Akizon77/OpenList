@@ -48,13 +48,24 @@ func Init(mode string) error {
 }
 
 func Search(ctx context.Context, req model.SearchReq) ([]model.SearchNode, int64, error) {
-	return instance.Search(ctx, req)
+	local := instance
+	if local == nil {
+		return nil, 0, errs.SearchNotAvailable
+	}
+	return local.Search(ctx, req)
 }
 
 const searchBatchSize = 1000
 
 func SearchFiltered(ctx context.Context, req model.SearchReq, filter searcher.Filter) ([]model.SearchNode, int64, error) {
-	if filteredSearcher, ok := instance.(searcher.FilteredSearcher); ok {
+	return searchWithDrivers(ctx, req, filter)
+}
+
+func searchLocalFiltered(ctx context.Context, local searcher.Searcher, req model.SearchReq, filter searcher.Filter) ([]model.SearchNode, int64, error) {
+	if local == nil {
+		return nil, 0, errs.SearchNotAvailable
+	}
+	if filteredSearcher, ok := local.(searcher.FilteredSearcher); ok {
 		return filteredSearcher.SearchFiltered(ctx, req, filter)
 	}
 
@@ -69,7 +80,10 @@ func SearchFiltered(ctx context.Context, req model.SearchReq, filter searcher.Fi
 		processedTotal int64
 	)
 	for {
-		nodes, total, err := instance.Search(ctx, batchReq)
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		nodes, total, err := local.Search(ctx, batchReq)
 		if err != nil {
 			return nil, 0, err
 		}

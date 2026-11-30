@@ -1,0 +1,252 @@
+package emby
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+)
+
+func (d *Emby) Search(ctx context.Context, args driver.DriverSearchArgs) ([]model.SearchNode, int64, error) {
+	if args.Page < 1 || args.PerPage < 1 {
+		return nil, 0, fmt.Errorf("invalid emby search page: page=%d per_page=%d", args.Page, args.PerPage)
+	}
+
+	args.Parent = utils.FixAndCleanPath(args.Parent)
+	if args.Parent == "/"+embyResumeFolderName {
+		return d.searchResume(ctx, args)
+	}
+
+	parentID, err := d.resolveSearchParentID(ctx, args.Parent)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	items, total, err := d.getSearchPage(ctx, parentID, args)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(items) == 0 {
+		return nil, total, nil
+	}
+
+	parentPaths, views, err := d.initSearchPathCache(ctx, args.Parent, parentID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	nodes := make([]model.SearchNode, 0, len(items))
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		if id == "" || id == parentID {
+			continue
+		}
+
+		parent := "/"
+		if view, ok := views[id]; ok {
+			item = view
+		} else {
+			parent, err = d.resolveItemParentPath(ctx, item, id, parentPaths)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if parent == "" {
+			continue
+		}
+
+		name := embySearchName(item)
+		if name == "" {
+			continue
+		}
+		if item.IsFolder {
+			parentPaths[id] = path.Join(parent, name)
+		}
+		nodes = append(nodes, embySearchNode(parent, name, item))
+	}
+
+	skipped := int64(len(items) - len(nodes))
+	return nodes, max(total-skipped, int64(len(nodes))), nil
+}
+
+func (d *Emby) resolveSearchParentID(ctx context.Context, parent string) (string, error) {
+	if parent == "/" {
+		return strings.TrimSpace(d.RootFolderID), nil
+	}
+	// Skip listing hooks so resolving a subfolder does not trigger index updates.
+	getCtx := context.WithValue(ctx, conf.SkipHookKey, struct{}{})
+	obj, err := op.Get(getCtx, d, parent, true)
+	if err != nil {
+		return "", err
+	}
+	if !obj.IsDir() {
+		return "", errs.NotFolder
+	}
+	parentID := strings.TrimSpace(obj.GetID())
+	if parentID == "" {
+		return "", fmt.Errorf("emby folder %q has no id", parent)
+	}
+	return parentID, nil
+}
+
+func (d *Emby) getSearchPage(ctx context.Context, parentID string, args driver.DriverSearchArgs) ([]embyItem, int64, error) {
+	start := (args.Page - 1) * args.PerPage
+	query := url.Values{
+		"SearchTerm":             {strings.TrimSpace(args.Keywords)},
+		"Recursive":              {"true"},
+		"Fields":                 {embyItemFields + ",ParentId"},
+		"StartIndex":             {strconv.Itoa(start)},
+		"Limit":                  {strconv.Itoa(args.PerPage)},
+		"EnableTotalRecordCount": {"true"},
+	}
+	if parentID != "" {
+		query.Set("ParentId", parentID)
+	}
+	switch args.Scope {
+	case 1:
+		query.Set("IsFolder", "true")
+	case 2:
+		query.Set("IsFolder", "false")
+	}
+
+	_, userID := d.auth()
+	var resp listResp
+	if err := d.getJSON(ctx, "/Users/"+userID+"/Items", query, &resp, "search"); err != nil {
+		return nil, 0, err
+	}
+	if resp.TotalRecordCount == nil || *resp.TotalRecordCount < 0 {
+		return nil, 0, fmt.Errorf("emby search response has invalid total record count")
+	}
+	return resp.Items, int64(*resp.TotalRecordCount), nil
+}
+
+func (d *Emby) initSearchPathCache(ctx context.Context, parent, parentID string) (map[string]string, map[string]embyItem, error) {
+	parentPaths := make(map[string]string)
+	views := make(map[string]embyItem)
+	if parentID != "" {
+		parentPaths[parentID] = parent
+		return parentPaths, views, nil
+	}
+
+	// Default mounts list Views at the root; preload them to anchor ancestor paths.
+	libraries, err := d.getViews(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, view := range libraries {
+		name := embySearchName(view)
+		if name == "" {
+			continue
+		}
+		id := strings.TrimSpace(view.ID)
+		parentPaths[id] = path.Join("/", name)
+		views[id] = view
+	}
+	return parentPaths, views, nil
+}
+
+func (d *Emby) resolveItemParentPath(ctx context.Context, item embyItem, id string, parentPaths map[string]string) (string, error) {
+	if parent, ok := parentPaths[strings.TrimSpace(item.ParentID)]; ok {
+		return parent, nil
+	}
+
+	_, userID := d.auth()
+	var ancestors []embyItem
+	endpoint := "/Items/" + url.PathEscape(id) + "/Ancestors"
+	if err := d.getJSON(ctx, endpoint, url.Values{"UserId": {userID}}, &ancestors, "search ancestors"); err != nil {
+		return "", err
+	}
+
+	// Ancestors come nearest-first. Find the first known anchor and walk back down,
+	// caching each directory so siblings avoid repeated /Ancestors requests.
+	for i, ancestor := range ancestors {
+		parent, ok := parentPaths[strings.TrimSpace(ancestor.ID)]
+		if !ok {
+			continue
+		}
+		for j := i - 1; j >= 0; j-- {
+			dir := ancestors[j]
+			dir.IsFolder = true
+			name := embySearchName(dir)
+			if name == "" {
+				return "", nil
+			}
+			parent = path.Join(parent, name)
+			parentPaths[strings.TrimSpace(dir.ID)] = parent
+		}
+		return parent, nil
+	}
+	return "", nil
+}
+
+func (d *Emby) searchResume(ctx context.Context, args driver.DriverSearchArgs) ([]model.SearchNode, int64, error) {
+	if args.Scope == 1 {
+		return nil, 0, nil
+	}
+	items, err := d.getResumeItems(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	keywords := strings.Fields(strings.ToLower(args.Keywords))
+	matched := make([]model.SearchNode, 0, len(items))
+	for _, item := range items {
+		if item.IsFolder {
+			continue
+		}
+		name := embySearchName(item)
+		if name == "" || !containsAllKeywords(name, keywords) {
+			continue
+		}
+		matched = append(matched, embySearchNode(args.Parent, name, item))
+	}
+
+	total := int64(len(matched))
+	start := (args.Page - 1) * args.PerPage
+	if start >= len(matched) {
+		return nil, total, nil
+	}
+	return matched[start:min(start+args.PerPage, len(matched))], total, nil
+}
+
+func containsAllKeywords(text string, lowerKeywords []string) bool {
+	lower := strings.ToLower(text)
+	for _, kw := range lowerKeywords {
+		if !strings.Contains(lower, kw) {
+			return false
+		}
+	}
+	return true
+}
+
+func embySearchName(item embyItem) string {
+	if strings.TrimSpace(item.ID) == "" {
+		return ""
+	}
+	// Match op.List, which applies conf.FilenameCharMap via model.WrapObjsName.
+	return utils.MappingName(formatItemDisplayName(item))
+}
+
+func embySearchNode(parent, name string, item embyItem) model.SearchNode {
+	node := model.SearchNode{
+		Parent: parent,
+		Name:   name,
+		IsDir:  item.IsFolder,
+		Size:   item.Size,
+	}
+	if node.IsDir {
+		node.Size = 0
+	}
+	return node
+}
+
+var _ driver.Searcher = (*Emby)(nil)

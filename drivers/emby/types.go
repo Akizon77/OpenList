@@ -21,6 +21,7 @@ type embyItem struct {
 	MediaSources  []embyMediaSource `json:"MediaSources"`
 	Name          string            `json:"Name"`
 	ID            string            `json:"Id"`
+	ParentID      string            `json:"ParentId"`
 	Type          string            `json:"Type"`
 	MediaType     string            `json:"MediaType"`
 	Path          string            `json:"Path"`

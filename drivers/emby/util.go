@@ -12,6 +12,7 @@ var episodeCodeRegexp = regexp.MustCompile(`(?i)\bS\d{1,2}E\d{1,2}\b`)
 
 const (
 	embyPageSize         = 1000
+	embyItemFields       = "Path,Size,DateCreated,SeriesName,IndexNumber,ParentIndexNumber,MediaSources,MediaStreams"
 	embyResumeFolderID   = "emby-resume"
 	embyResumeFolderName = "继续观看"
 )
@@ -52,7 +53,7 @@ func (d *Emby) getResumeItems(ctx context.Context) ([]embyItem, error) {
 }
 
 func (d *Emby) getPagedItems(ctx context.Context, endpoint string, query url.Values) ([]embyItem, error) {
-	query.Set("Fields", "Path,Size,DateCreated,SeriesName,IndexNumber,ParentIndexNumber,MediaSources,MediaStreams")
+	query.Set("Fields", embyItemFields)
 	items := make([]embyItem, 0)
 	for startIndex := 0; ; {
 		var page listResp
