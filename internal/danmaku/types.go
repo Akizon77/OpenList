@@ -18,6 +18,7 @@ type MediaMetadata struct {
 }
 
 type SearchInput struct {
+	Path  string
 	Query string
 	Media *MediaMetadata
 }
@@ -77,6 +78,8 @@ type CommentsResult struct {
 
 type parsedName struct {
 	Query         string
+	Queries       []string
+	EpisodeTitle  string
 	SeasonNumber  *int
 	EpisodeNumber *int
 }

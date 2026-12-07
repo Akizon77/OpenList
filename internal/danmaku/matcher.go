@@ -3,26 +3,37 @@ package danmaku
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
+
+const maxSearchQueries = 4
 
 var (
 	candidateSeasonPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bseason[\s._-]*(\d{1,2})\b`),
 		regexp.MustCompile(`(?i)(\d{1,2})(?:st|nd|rd|th)[\s._-]*season\b`),
 		regexp.MustCompile(`(?i)(?:^|[\s._-])s(\d{1,2})(?:$|[\s._-])`),
-		regexp.MustCompile(`第\s*([0-9一二三四五六七八九十百]+)\s*季`),
+		regexp.MustCompile(`第\s*([0-9零〇一二两兩三四五六七八九十百]+)\s*[季期]`),
 	}
 	candidateEpisodePatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bS(\d{1,2})E(\d{1,3})\b`),
-		regexp.MustCompile(`第\s*([0-9一二三四五六七八九十百]+)\s*[话話集回]`),
-		regexp.MustCompile(`(?i)(?:^|[\s._-])(?:e|ep|episode)[\s._-]*(\d{1,3})(?:$|[\s._-])`),
+		regexp.MustCompile(`第\s*([0-9零〇一二两兩三四五六七八九十百]+)\s*[话話集回]`),
+		regexp.MustCompile(`(?i)(?:^|[\s._\-\[\]()【】（）])(?:e|ep|episode)[\s._-]*(\d{1,3})(?:$|[\s._\-\[\]()【】（）])`),
 	}
-	specialEpisodePattern = regexp.MustCompile(`(?i)^\s*S(\d{1,3})(?:\s|$)`)
+	leadingEpisodeNumberPattern = regexp.MustCompile(`^\s*#?(\d{1,3})(?:\s|[.:：\-_]|$)`)
+	specialEpisodePattern       = regexp.MustCompile(`(?i)^\s*(?:S|SP|OVA|OAD|特别篇|特別篇|番外篇?)[\s._-]*(\d{1,3})(?:\s|$|[:：.\-_])`)
+	candidateYearSuffixPattern  = regexp.MustCompile(`\s*[\(（\[](?:19|20)\d{2}[\)）\]]\s*$`)
 )
+
+type matchOptions struct {
+	preferredFullTitle string
+	episodeTitle       string
+}
 
 type Service struct {
 	client *Client
@@ -53,7 +64,8 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 		media = &MediaMetadata{}
 	}
 	manual := ParseQuery(input.Query)
-	parsedMedia := ParseName(media.Name, media.ParentName)
+	ancestors := extractAncestorDirs(input.Path, media.ParentName)
+	parsedMedia := parseMediaName(media.Name, ancestors)
 
 	season := firstInt(manual.SeasonNumber, media.SeasonNumber, parsedMedia.SeasonNumber)
 	episode := firstInt(manual.EpisodeNumber, media.EpisodeNumber, parsedMedia.EpisodeNumber)
@@ -64,7 +76,13 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 		episode = nil
 	}
 
-	candidates := titleCandidates(media, parsedMedia.Query, manual, isMovie)
+	isStructured := isStructuredMedia(media)
+	candidates := titleCandidates(media, parsedMedia, manual, isMovie, isStructured)
+	episodeTitle := parsedMedia.EpisodeTitle
+	if manual.Query != "" {
+		episodeTitle = ""
+	}
+
 	result := &SearchResult{
 		SuggestedQuery: suggestedQuery(candidates, season, episode),
 		SeasonNumber:   season,
@@ -80,7 +98,9 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 	}
 
 	seenTitles := make(map[string]struct{})
-	for index, title := range candidates {
+	queriedCount := 0
+	hadAnyCandidates := false
+	for _, title := range candidates {
 		normalizedTitle := strings.TrimSpace(title)
 		key := strings.ToLower(normalizedTitle)
 		if normalizedTitle == "" {
@@ -89,22 +109,40 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 		if _, ok := seenTitles[key]; ok {
 			continue
 		}
+		if queriedCount >= maxSearchQueries {
+			break
+		}
 		seenTitles[key] = struct{}{}
-		if index > 0 {
+		if queriedCount > 0 {
 			result.FallbackQueries = append(result.FallbackQueries, normalizedTitle)
 		}
+		queriedCount++
 
-		candidates, err := s.client.SearchEpisodes(ctx, normalizedTitle)
+		upstreamCandidates, err := s.client.SearchEpisodes(ctx, normalizedTitle)
 		if err != nil {
 			return nil, err
 		}
-		if len(candidates) == 0 {
+		if len(upstreamCandidates) == 0 {
 			continue
 		}
-		result.Query = normalizedTitle
-		result.Candidates = candidates
-		result.Status, result.Match, result.EpisodeID = selectMatch(candidates, normalizedTitle, isMovie, season, episode)
-		if result.Status != MatchStatusNotFound {
+
+		opts := matchOptions{
+			preferredFullTitle: resolvePreferredFullTitle(normalizedTitle, parsedMedia),
+			episodeTitle:       episodeTitle,
+		}
+		status, match, episodeID := selectMatchWithOptions(upstreamCandidates, normalizedTitle, isMovie, season, episode, opts)
+		if status != MatchStatusNotFound || !hadAnyCandidates {
+			hadAnyCandidates = true
+			result.Query = normalizedTitle
+			result.Candidates = upstreamCandidates
+			result.Status = status
+			result.Match = match
+			result.EpisodeID = episodeID
+			if manual.Query == "" {
+				result.SuggestedQuery = suggestedQuery([]string{normalizedTitle}, season, episode)
+			}
+		}
+		if status != MatchStatusNotFound {
 			return result, nil
 		}
 	}
@@ -112,17 +150,58 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 	return result, nil
 }
 
-func titleCandidates(media *MediaMetadata, parsedQuery string, manual parsedName, isMovie bool) []string {
+func isStructuredMedia(media *MediaMetadata) bool {
+	if media == nil {
+		return false
+	}
+	return strings.TrimSpace(media.ItemType) != "" ||
+		strings.TrimSpace(media.ItemID) != "" ||
+		strings.TrimSpace(media.SeriesName) != "" ||
+		strings.TrimSpace(media.OriginalTitle) != ""
+}
+
+func resolvePreferredFullTitle(normalizedTitle string, parsed parsedName) string {
+	if parsed.EpisodeTitle == "" || len(parsed.Queries) < 2 {
+		return ""
+	}
+	if !strings.EqualFold(normalizedTitle, parsed.Queries[0]) {
+		return ""
+	}
+	second := parsed.Queries[1]
+	normFirst := normalizeMatchTitle(normalizedTitle)
+	normSecond := normalizeMatchTitle(second)
+	normEp := normalizeMatchTitle(parsed.EpisodeTitle)
+	if normFirst != "" && normEp != "" && strings.HasPrefix(normSecond, normFirst) && strings.Contains(normSecond, normEp) {
+		return second
+	}
+	return ""
+}
+
+func titleCandidates(media *MediaMetadata, parsed parsedName, manual parsedName, isMovie, isStructured bool) []string {
 	if manual.Query != "" {
 		return []string{manual.Query}
 	}
 	var candidates []string
-	if isMovie {
-		candidates = append(candidates, media.Name, media.OriginalTitle)
-	} else {
-		candidates = append(candidates, media.SeriesName, media.OriginalTitle, media.Name)
+	if isStructured {
+		if isMovie {
+			candidates = append(candidates, media.Name, media.OriginalTitle)
+		} else {
+			candidates = append(candidates, media.SeriesName, media.OriginalTitle, media.Name)
+		}
+		candidates = append(candidates, parsed.Queries...)
+		return candidates
 	}
-	candidates = append(candidates, parsedQuery)
+
+	candidates = append(candidates, parsed.Queries...)
+	if len(candidates) == 0 {
+		baseName := strings.TrimSpace(media.Name)
+		if ext := filepath.Ext(baseName); ext != "" {
+			baseName = strings.TrimSpace(strings.TrimSuffix(baseName, ext))
+		}
+		if baseName != "" {
+			candidates = append(candidates, baseName)
+		}
+	}
 	return candidates
 }
 
@@ -141,6 +220,10 @@ func suggestedQuery(candidates []string, season, episode *int) string {
 }
 
 func selectMatch(candidates []AnimeCandidate, requestedTitle string, isMovie bool, season, episode *int) (string, *MatchedEpisode, int64) {
+	return selectMatchWithOptions(candidates, requestedTitle, isMovie, season, episode, matchOptions{})
+}
+
+func selectMatchWithOptions(candidates []AnimeCandidate, requestedTitle string, isMovie bool, season, episode *int, opts matchOptions) (string, *MatchedEpisode, int64) {
 	type candidateMatch struct {
 		score   int
 		anime   AnimeCandidate
@@ -157,6 +240,10 @@ func selectMatch(candidates []AnimeCandidate, requestedTitle string, isMovie boo
 		if score == 0 {
 			continue
 		}
+		if opts.preferredFullTitle != "" && titleScore(opts.preferredFullTitle, candidate.AnimeTitle) == 100 {
+			score = 120
+		}
+
 		candidateSeason := extractCandidateSeason(candidate.AnimeTitle)
 		if !seasonCompatible(season, candidateSeason) {
 			continue
@@ -166,7 +253,7 @@ func selectMatch(candidates []AnimeCandidate, requestedTitle string, isMovie boo
 		if isMovie {
 			episodeIndex = 0
 		} else {
-			episodeIndex = findEpisodeIndex(candidate.Episodes, season, episode)
+			episodeIndex = findEpisodeIndex(candidate.Episodes, season, episode, opts.episodeTitle)
 		}
 		if episodeIndex < 0 || episodeIndex >= len(candidate.Episodes) {
 			continue
@@ -209,6 +296,20 @@ func selectMatch(candidates []AnimeCandidate, requestedTitle string, isMovie boo
 	if len(best) == 1 && bestScore >= 80 {
 		return matchResult(best[0].anime, best[0].episode)
 	}
+	if len(best) > 1 && bestScore >= 80 && opts.episodeTitle != "" {
+		normEpTitle := normalizeMatchTitle(opts.episodeTitle)
+		if utf8.RuneCountInString(normEpTitle) >= 2 {
+			var epMatched []candidateMatch
+			for _, m := range best {
+				if episodeTitleMatches(m.episode.EpisodeTitle, normEpTitle) {
+					epMatched = append(epMatched, m)
+				}
+			}
+			if len(epMatched) == 1 {
+				return matchResult(epMatched[0].anime, epMatched[0].episode)
+			}
+		}
+	}
 	return MatchStatusAmbiguous, nil, 0
 }
 
@@ -232,10 +333,28 @@ func titleScore(requested, candidate string) int {
 	if requestedNorm == candidateNorm {
 		return 100
 	}
+	requestedCompact := strings.ReplaceAll(requestedNorm, " ", "")
+	candidateCompact := strings.ReplaceAll(candidateNorm, " ", "")
+	if requestedCompact != "" && requestedCompact == candidateCompact {
+		return 100
+	}
 	if strings.HasPrefix(candidateNorm, requestedNorm) || strings.HasPrefix(requestedNorm, candidateNorm) {
 		return 80
 	}
+	if minRuneCount(requestedCompact, candidateCompact) >= 2 &&
+		(strings.HasPrefix(candidateCompact, requestedCompact) || strings.HasPrefix(requestedCompact, candidateCompact)) {
+		return 80
+	}
 	return 0
+}
+
+func minRuneCount(a, b string) int {
+	ca := utf8.RuneCountInString(a)
+	cb := utf8.RuneCountInString(b)
+	if ca < cb {
+		return ca
+	}
+	return cb
 }
 
 func normalizeMatchTitle(value string) string {
@@ -256,9 +375,11 @@ func normalizeMatchTitle(value string) string {
 }
 
 func stripSeasonSuffix(value string) string {
+	value = candidateYearSuffixPattern.ReplaceAllString(value, " ")
 	for _, pattern := range candidateSeasonPatterns {
 		value = pattern.ReplaceAllString(value, " ")
 	}
+	value = candidateYearSuffixPattern.ReplaceAllString(value, " ")
 	return strings.TrimSpace(value)
 }
 
@@ -288,39 +409,111 @@ func seasonCompatible(requested, candidate *int) bool {
 	return *requested == *candidate
 }
 
-func findEpisodeIndex(episodes []EpisodeCandidate, season, episode *int) int {
+func findEpisodeIndex(episodes []EpisodeCandidate, season, episode *int, episodeTitle string) int {
+	normEpTitle := normalizeMatchTitle(episodeTitle)
+	hasTitleHint := utf8.RuneCountInString(normEpTitle) >= 2
+
 	if episode == nil {
 		if len(episodes) == 1 {
 			return 0
 		}
+		if hasTitleHint {
+			matchedIdx := -1
+			matchCount := 0
+			for index, candidate := range episodes {
+				if episodeTitleMatches(candidate.EpisodeTitle, normEpTitle) {
+					matchedIdx = index
+					matchCount++
+				}
+			}
+			if matchCount == 1 {
+				return matchedIdx
+			}
+		}
 		return -1
 	}
+
 	requestedEpisode := *episode
 	if season != nil && *season == 0 {
+		var specialMatches []int
 		for index, candidate := range episodes {
 			match := specialEpisodePattern.FindStringSubmatch(strings.TrimSpace(candidate.EpisodeTitle))
 			if len(match) < 2 {
 				continue
 			}
 			if number, err := strconv.Atoi(match[1]); err == nil && number == requestedEpisode {
-				return index
+				specialMatches = append(specialMatches, index)
 			}
+		}
+		if len(specialMatches) > 0 {
+			return pickBestEpisodeIndex(episodes, specialMatches, normEpTitle, hasTitleHint)
 		}
 	}
 
+	var matchedIndices []int
+	anyExplicit := false
 	for index, candidate := range episodes {
-		for _, number := range extractEpisodeNumbers(candidate.EpisodeTitle) {
+		nums := extractEpisodeNumbers(candidate.EpisodeTitle)
+		if len(nums) > 0 {
+			anyExplicit = true
+		}
+		for _, number := range nums {
 			if number == requestedEpisode {
-				return index
+				matchedIndices = append(matchedIndices, index)
+				break
 			}
 		}
 	}
+	if len(matchedIndices) > 0 {
+		return pickBestEpisodeIndex(episodes, matchedIndices, normEpTitle, hasTitleHint)
+	}
+
+	if !anyExplicit {
+		for index, candidate := range episodes {
+			if m := leadingEpisodeNumberPattern.FindStringSubmatch(candidate.EpisodeTitle); len(m) >= 2 {
+				if num, err := strconv.Atoi(m[1]); err == nil && num == requestedEpisode {
+					matchedIndices = append(matchedIndices, index)
+				}
+			}
+		}
+		if len(matchedIndices) > 0 {
+			return pickBestEpisodeIndex(episodes, matchedIndices, normEpTitle, hasTitleHint)
+		}
+	}
+
 	if requestedEpisode == 1 && len(episodes) > 0 {
-		if len(extractEpisodeNumbers(episodes[0].EpisodeTitle)) == 0 {
+		if len(extractEpisodeNumbers(episodes[0].EpisodeTitle)) == 0 &&
+			!leadingEpisodeNumberPattern.MatchString(episodes[0].EpisodeTitle) {
 			return 0
 		}
 	}
 	return -1
+}
+
+func pickBestEpisodeIndex(episodes []EpisodeCandidate, indices []int, normEpTitle string, hasTitleHint bool) int {
+	if len(indices) == 1 || !hasTitleHint {
+		return indices[0]
+	}
+	for _, idx := range indices {
+		if episodeTitleMatches(episodes[idx].EpisodeTitle, normEpTitle) {
+			return idx
+		}
+	}
+	return indices[0]
+}
+
+func episodeTitleMatches(candidateTitle, normEpTitle string) bool {
+	normCand := normalizeMatchTitle(candidateTitle)
+	if normCand == "" || normEpTitle == "" {
+		return false
+	}
+	if normCand == normEpTitle || strings.Contains(normCand, normEpTitle) {
+		return true
+	}
+	if utf8.RuneCountInString(normCand) >= 2 && strings.Contains(normEpTitle, normCand) {
+		return true
+	}
+	return false
 }
 
 func extractEpisodeNumbers(title string) []int {

@@ -50,27 +50,33 @@ func FsDanmakuSearch(c *gin.Context) {
 	if !authorizeDanmakuPath(c, req.Path, req.Password) {
 		return
 	}
-	if req.Media == nil {
-		req.Media = &danmaku.MediaMetadata{}
-	}
-	if strings.TrimSpace(req.Media.Name) == "" {
-		req.Media.Name = stdpath.Base(req.Path)
-		req.Media.ParentName = stdpath.Base(stdpath.Dir(req.Path))
-	}
 	service, err := newDanmakuService()
 	if err != nil {
 		common.ErrorResp(c, err, 500, true)
 		return
 	}
-	result, err := service.Search(c.Request.Context(), danmaku.SearchInput{
-		Query: req.Query,
-		Media: req.Media,
-	})
+	result, err := service.Search(c.Request.Context(), buildDanmakuSearchInput(req))
 	if err != nil {
 		common.ErrorResp(c, err, 502, true)
 		return
 	}
 	common.SuccessResp(c, result)
+}
+
+func buildDanmakuSearchInput(req DanmakuSearchReq) danmaku.SearchInput {
+	media := req.Media
+	if media == nil {
+		media = &danmaku.MediaMetadata{}
+	}
+	if strings.TrimSpace(media.Name) == "" {
+		media.Name = stdpath.Base(req.Path)
+		media.ParentName = stdpath.Base(stdpath.Dir(req.Path))
+	}
+	return danmaku.SearchInput{
+		Path:  req.Path,
+		Query: req.Query,
+		Media: media,
+	}
 }
 
 func FsDanmakuComments(c *gin.Context) {

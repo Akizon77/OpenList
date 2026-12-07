@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -183,5 +184,236 @@ func TestServiceSearchManualQueryOverridesStructuredEpisode(t *testing.T) {
 	}
 	if result.Status != MatchStatusMatched || result.EpisodeID != 303 || result.SeasonNumber == nil || *result.SeasonNumber != 2 {
 		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestServiceSearchFansubPrefixFrierenInSingleRequest(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if got := r.URL.Query().Get("anime"); got != "葬送的芙莉莲" {
+			t.Fatalf("anime query = %q, want 葬送的芙莉莲", got)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"animes": []any{map[string]any{
+				"animeId":    10,
+				"animeTitle": "葬送的芙莉莲",
+				"type":       "tvseries",
+				"episodes": []any{
+					map[string]any{"episodeId": 1004, "episodeTitle": "第4话 魂之眠地"},
+					map[string]any{"episodeId": 1005, "episodeTitle": "第5话 死者的幻影"},
+				},
+			}},
+		})
+	}))
+	defer server.Close()
+
+	service := NewService(newTestClient(t, server))
+	result, err := service.Search(context.Background(), SearchInput{
+		Path: "/番剧/[S01E05][北宇治字幕组] 葬送的芙莉莲 - 死者的幻影.mp4",
+		Media: &MediaMetadata{
+			Name:       "[S01E05][北宇治字幕组] 葬送的芙莉莲 - 死者的幻影.mp4",
+			ParentName: "番剧",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("requests = %d, want 1", requests.Load())
+	}
+	if result.Status != MatchStatusMatched || result.EpisodeID != 1005 {
+		t.Fatalf("result = %#v", result)
+	}
+	if result.SuggestedQuery != "葬送的芙莉莲 S01E05" {
+		t.Fatalf("suggested_query = %q, want 葬送的芙莉莲 S01E05", result.SuggestedQuery)
+	}
+}
+
+func TestServiceSearchPrefersArcTitleOverBaseSeries(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("anime"); got != "刀剑神域" {
+			t.Fatalf("anime query = %q, want 刀剑神域", got)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"animes": []any{
+				map[string]any{
+					"animeId":    1,
+					"animeTitle": "刀剑神域",
+					"type":       "tvseries",
+					"episodes": []any{
+						map[string]any{"episodeId": 105, "episodeTitle": "第5话"},
+					},
+				},
+				map[string]any{
+					"animeId":    2,
+					"animeTitle": "刀剑神域 爱丽丝篇",
+					"type":       "tvseries",
+					"episodes": []any{
+						map[string]any{"episodeId": 205, "episodeTitle": "第5话"},
+					},
+				},
+			},
+		})
+	}))
+	defer server.Close()
+
+	service := NewService(newTestClient(t, server))
+	result, err := service.Search(context.Background(), SearchInput{
+		Media: &MediaMetadata{
+			Name: "[S01E05][字幕组] 刀剑神域 - 爱丽丝篇.mp4",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	if result.Status != MatchStatusMatched || result.Match == nil || result.Match.AnimeID != 2 || result.EpisodeID != 205 {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestServiceSearchFallsBackAcrossBilingualTitles(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query().Get("anime")
+		var animes []any
+		if query == "Sousou no Frieren" {
+			animes = []any{map[string]any{
+				"animeId":    11,
+				"animeTitle": "Sousou no Frieren",
+				"type":       "tvseries",
+				"episodes": []any{
+					map[string]any{"episodeId": 1105, "episodeTitle": "EP05"},
+				},
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "animes": animes})
+	}))
+	defer server.Close()
+
+	service := NewService(newTestClient(t, server))
+	result, err := service.Search(context.Background(), SearchInput{
+		Media: &MediaMetadata{
+			Name: "[Lilith-Raws] 葬送的芙莉莲 ／ Sousou no Frieren - 05 [Baha][WEB-DL][1080p].mp4",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	if result.Status != MatchStatusMatched || result.EpisodeID != 1105 || result.Query != "Sousou no Frieren" {
+		t.Fatalf("result = %#v", result)
+	}
+	if result.SuggestedQuery != "Sousou no Frieren" {
+		t.Fatalf("suggested_query = %q, want Sousou no Frieren", result.SuggestedQuery)
+	}
+}
+
+func TestServiceSearchMultiLevelPathAndEpisodeTitleOnlyFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query().Get("anime")
+		var animes []any
+		if query == "葬送的芙莉莲" {
+			animes = []any{map[string]any{
+				"animeId":    12,
+				"animeTitle": "葬送的芙莉莲",
+				"type":       "tvseries",
+				"episodes": []any{
+					map[string]any{"episodeId": 1205, "episodeTitle": "第5话 死者的幻影"},
+				},
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "animes": animes})
+	}))
+	defer server.Close()
+
+	service := NewService(newTestClient(t, server))
+
+	t.Run("three level season path", func(t *testing.T) {
+		result, err := service.Search(context.Background(), SearchInput{
+			Path: "/Anime/葬送的芙莉莲/Season 1/05.mkv",
+			Media: &MediaMetadata{
+				Name:       "05.mkv",
+				ParentName: "Season 1",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if result.Status != MatchStatusMatched || result.EpisodeID != 1205 || result.SuggestedQuery != "葬送的芙莉莲 S01E05" {
+			t.Fatalf("result = %#v", result)
+		}
+	})
+
+	t.Run("episode title only file falls back to parent series", func(t *testing.T) {
+		result, err := service.Search(context.Background(), SearchInput{
+			Path: "/番剧/葬送的芙莉莲/[S01E05][北宇治字幕组] 死者的幻影.mp4",
+			Media: &MediaMetadata{
+				Name:       "[S01E05][北宇治字幕组] 死者的幻影.mp4",
+				ParentName: "葬送的芙莉莲",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if result.Status != MatchStatusMatched || result.EpisodeID != 1205 || result.SuggestedQuery != "葬送的芙莉莲 S01E05" {
+			t.Fatalf("result = %#v", result)
+		}
+	})
+}
+
+func TestServiceSearchMatchesByEpisodeTitleWithoutNumberAndStrippedYearFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query().Get("anime")
+		var animes []any
+		switch query {
+		case "葬送的芙莉莲":
+			animes = []any{map[string]any{
+				"animeId":    13,
+				"animeTitle": "葬送的芙莉莲",
+				"type":       "tvseries",
+				"episodes": []any{
+					map[string]any{"episodeId": 1304, "episodeTitle": "第4话 魂之眠地"},
+					map[string]any{"episodeId": 1305, "episodeTitle": "第5话 死者的幻影"},
+				},
+			}}
+		case "Movie":
+			animes = []any{map[string]any{
+				"animeId":    20,
+				"animeTitle": "Movie",
+				"type":       "movie",
+				"episodes": []any{
+					map[string]any{"episodeId": 2001, "episodeTitle": "Movie"},
+				},
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "animes": animes})
+	}))
+	defer server.Close()
+
+	service := NewService(newTestClient(t, server))
+
+	epResult, err := service.Search(context.Background(), SearchInput{
+		Media: &MediaMetadata{
+			Name: "葬送的芙莉莲 - 死者的幻影.mp4",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Search() episode title error = %v", err)
+	}
+	if epResult.Status != MatchStatusMatched || epResult.EpisodeID != 1305 {
+		t.Fatalf("epResult = %#v", epResult)
+	}
+
+	movieResult, err := service.Search(context.Background(), SearchInput{
+		Media: &MediaMetadata{
+			Name: "Movie.2024.2160p.mkv",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Search() movie fallback error = %v", err)
+	}
+	if movieResult.Status != MatchStatusMatched || movieResult.EpisodeID != 2001 || movieResult.Query != "Movie" {
+		t.Fatalf("movieResult = %#v", movieResult)
 	}
 }
