@@ -322,6 +322,111 @@ func TestParseNameDoesNotTreatResolutionAsEpisode(t *testing.T) {
 	}
 }
 
+func TestParseMediaNamePercentEncodedAndAirdatePaths(t *testing.T) {
+	tests := []struct {
+		name         string
+		path         string
+		file         string
+		parent       string
+		query        string
+		queries      []string
+		episodeTitle string
+		season       *int
+		episode      *int
+	}{
+		{
+			name:         "frieren percent encoded file under airdate folder",
+			path:         "/GDrive/ani/Bangumi/2023-10_葬送的芙莉莲/[S01E09][北宇治字幕组]%20葬送的芙莉莲%20-%20断头台阿乌拉.mp4",
+			file:         "[S01E09][北宇治字幕组]%20葬送的芙莉莲%20-%20断头台阿乌拉.mp4",
+			parent:       "2023-10_葬送的芙莉莲",
+			query:        "葬送的芙莉莲",
+			queries:      []string{"葬送的芙莉莲", "葬送的芙莉莲 断头台阿乌拉"},
+			episodeTitle: "断头台阿乌拉",
+			season:       intPointerValue(1),
+			episode:      intPointerValue(9),
+		},
+		{
+			name:    "numeric episode inherits airdate stripped parent",
+			path:    "/GDrive/ani/Bangumi/2023-10_葬送的芙莉莲/09.mp4",
+			file:    "09.mp4",
+			parent:  "2023-10_葬送的芙莉莲",
+			query:   "葬送的芙莉莲",
+			queries: []string{"葬送的芙莉莲"},
+			episode: intPointerValue(9),
+		},
+		{
+			name:    "percent encoded utf8 folder and chinese airdate prefix",
+			path:    "/GDrive/ani/2023%E5%B9%B410%E6%9C%88_%E8%91%AC%E9%80%81%E7%9A%84%E8%8A%99%E8%8E%89%E8%8E%B2/09.mkv",
+			file:    "09.mkv",
+			parent:  "2023%E5%B9%B410%E6%9C%88_%E8%91%AC%E9%80%81%E7%9A%84%E8%8A%99%E8%8E%89%E8%8E%B2",
+			query:   "葬送的芙莉莲",
+			queries: []string{"葬送的芙莉莲"},
+			episode: intPointerValue(9),
+		},
+		{
+			name:    "deeply nested season and disc folders under airdate folder",
+			path:    "/GDrive/ani/Bangumi/2023-10_葬送的芙莉莲/Season 1/Disc 1/09.mkv",
+			file:    "09.mkv",
+			parent:  "Disc 1",
+			query:   "葬送的芙莉莲",
+			queries: []string{"葬送的芙莉莲"},
+			season:  intPointerValue(1),
+			episode: intPointerValue(9),
+		},
+		{
+			name:    "main episode subfolder climbs to series dir",
+			path:    "/GDrive/ani/Bangumi/2023Q4_葬送的芙莉莲/正片/09.mkv",
+			file:    "09.mkv",
+			parent:  "正片",
+			query:   "葬送的芙莉莲",
+			queries: []string{"葬送的芙莉莲"},
+			episode: intPointerValue(9),
+		},
+		{
+			name:    "generic library container stops ancestor climbing",
+			path:    "/MyDrive/ani/09.mkv",
+			file:    "09.mkv",
+			parent:  "ani",
+			query:   "",
+			episode: intPointerValue(9),
+		},
+		{
+			name:    "literal percent and plus preserved",
+			path:    "/Anime/Mob Psycho 100% + Bonus - 01.mkv",
+			file:    "Mob Psycho 100% + Bonus - 01.mkv",
+			parent:  "Anime",
+			query:   "Mob Psycho 100% + Bonus",
+			episode: intPointerValue(1),
+		},
+		{
+			name:    "year title without month is not stripped",
+			path:    "/Movies/2001 A Space Odyssey/2001 A Space Odyssey.mkv",
+			file:    "2001 A Space Odyssey.mkv",
+			parent:  "2001 A Space Odyssey",
+			query:   "2001 A Space Odyssey",
+			queries: []string{"2001 A Space Odyssey"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ancestors := extractAncestorDirs(test.path, test.parent)
+			got := parseMediaName(test.file, ancestors)
+			if got.Query != test.query {
+				t.Fatalf("query = %q, want %q (queries=%#v)", got.Query, test.query, got.Queries)
+			}
+			if test.queries != nil && !reflect.DeepEqual(got.Queries, test.queries) {
+				t.Fatalf("queries = %#v, want %#v", got.Queries, test.queries)
+			}
+			if test.episodeTitle != "" && got.EpisodeTitle != test.episodeTitle {
+				t.Fatalf("episodeTitle = %q, want %q", got.EpisodeTitle, test.episodeTitle)
+			}
+			assertOptionalInt(t, "season", got.SeasonNumber, test.season)
+			assertOptionalInt(t, "episode", got.EpisodeNumber, test.episode)
+		})
+	}
+}
+
 func intPointerValue(value int) *int {
 	return &value
 }

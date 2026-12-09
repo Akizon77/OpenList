@@ -7,11 +7,18 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
 
-const maxSearchQueries = 4
+const (
+	maxSearchQueries        = 4
+	defaultSearchCacheTTL   = 30 * time.Minute
+	defaultCommentsCacheTTL = 6 * time.Hour
+	defaultSearchCacheSize  = 512
+	defaultCommentCacheSize = 256
+)
 
 var (
 	candidateSeasonPatterns = []*regexp.Regexp{
@@ -35,27 +42,132 @@ type matchOptions struct {
 	episodeTitle       string
 }
 
+// EpisodeProvider abstracts an upstream danmaku metadata and comments provider.
+type EpisodeProvider interface {
+	SearchEpisodes(ctx context.Context, query string) ([]AnimeCandidate, error)
+	Comments(ctx context.Context, episodeID int64) (CommentsResult, error)
+}
+
+// ServiceConfig configures a multi-source danmaku Service with caching and provider priority.
+type ServiceConfig struct {
+	PublicProvider   EpisodeProvider
+	DandanplayClient *Client
+	PublicFirst      bool
+	SearchCacheTTL   time.Duration
+	CommentsCacheTTL time.Duration
+}
+
 type Service struct {
-	client *Client
+	client           *Client
+	publicProvider   EpisodeProvider
+	publicFirst      bool
+	searchCacheTTL   time.Duration
+	commentsCacheTTL time.Duration
+	searchCache      *ttlCache[[]AnimeCandidate]
+	commentsCache    *ttlCache[CommentsResult]
 }
 
 func NewService(client *Client) *Service {
-	return &Service{client: client}
+	return NewServiceWithConfig(ServiceConfig{
+		DandanplayClient: client,
+	})
+}
+
+// NewServiceWithConfig creates a danmaku Service that coordinates public APIs and Dandanplay
+// fallbacks with in-memory TTL caching and singleflight deduplication.
+func NewServiceWithConfig(cfg ServiceConfig) *Service {
+	searchTTL := cfg.SearchCacheTTL
+	if searchTTL <= 0 {
+		searchTTL = defaultSearchCacheTTL
+	}
+	commentsTTL := cfg.CommentsCacheTTL
+	if commentsTTL <= 0 {
+		commentsTTL = defaultCommentsCacheTTL
+	}
+	return &Service{
+		client:           cfg.DandanplayClient,
+		publicProvider:   cfg.PublicProvider,
+		publicFirst:      cfg.PublicFirst,
+		searchCacheTTL:   searchTTL,
+		commentsCacheTTL: commentsTTL,
+		searchCache:      newTTLCache[[]AnimeCandidate](defaultSearchCacheSize),
+		commentsCache:    newTTLCache[CommentsResult](defaultCommentCacheSize),
+	}
 }
 
 func (s *Service) Comments(ctx context.Context, episodeID int64) (*CommentsResult, error) {
-	if s == nil || s.client == nil {
+	if s == nil || (s.client == nil && s.publicProvider == nil) {
 		return nil, fmt.Errorf("danmaku service is not configured")
 	}
-	result, err := s.client.Comments(ctx, episodeID)
+	if episodeID <= 0 {
+		return nil, fmt.Errorf("invalid episode id")
+	}
+
+	var provider EpisodeProvider
+	var providerKey string
+	if IsBilibiliEpisodeID(episodeID) {
+		if s.publicProvider == nil {
+			return nil, fmt.Errorf("public bilibili danmaku provider is not configured")
+		}
+		provider = s.publicProvider
+		providerKey = "bilibili"
+	} else {
+		if s.client == nil {
+			return nil, fmt.Errorf("danmaku api url is not configured")
+		}
+		provider = s.client
+		providerKey = "dandanplay"
+	}
+
+	cacheKey := providerKey + ":" + strconv.FormatInt(episodeID, 10)
+	result, err := s.commentsCache.GetOrLoad(
+		ctx,
+		cacheKey,
+		s.commentsCacheTTL,
+		func(res CommentsResult) bool { return !res.Partial && res.Count > 0 },
+		func(loadCtx context.Context) (CommentsResult, error) {
+			return provider.Comments(loadCtx, episodeID)
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
 	return &result, nil
 }
 
+type namedProvider struct {
+	name     string
+	provider EpisodeProvider
+}
+
+func (s *Service) orderedProviders() []namedProvider {
+	var providers []namedProvider
+	addPublic := func() {
+		if s.publicProvider != nil {
+			providers = append(providers, namedProvider{name: "public", provider: s.publicProvider})
+		}
+	}
+	addDandan := func() {
+		if s.client != nil {
+			providers = append(providers, namedProvider{name: "dandanplay", provider: s.client})
+		}
+	}
+	if s.publicFirst {
+		addPublic()
+		addDandan()
+	} else {
+		addDandan()
+		addPublic()
+	}
+	return providers
+}
+
 func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult, error) {
-	if s == nil || s.client == nil {
+	if s == nil {
+		return nil, fmt.Errorf("danmaku service is not configured")
+	}
+	providers := s.orderedProviders()
+	if len(providers) == 0 {
 		return nil, fmt.Errorf("danmaku service is not configured")
 	}
 
@@ -83,18 +195,100 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 		episodeTitle = ""
 	}
 
-	result := &SearchResult{
-		SuggestedQuery: suggestedQuery(candidates, season, episode),
+	baseSuggested := suggestedQuery(candidates, season, episode)
+	if manual.Query != "" {
+		baseSuggested = strings.TrimSpace(input.Query)
+	}
+	if len(candidates) == 0 {
+		return &SearchResult{
+			SuggestedQuery: baseSuggested,
+			SeasonNumber:   season,
+			EpisodeNumber:  episode,
+			Status:         MatchStatusNotFound,
+			Candidates:     []AnimeCandidate{},
+		}, nil
+	}
+
+	var bestResult *SearchResult
+	var lastErr error
+	var succeededAny bool
+
+	for _, np := range providers {
+		res, err := s.searchWithProvider(
+			ctx,
+			np,
+			candidates,
+			parsedMedia,
+			manual,
+			isMovie,
+			season,
+			episode,
+			episodeTitle,
+			baseSuggested,
+		)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			continue
+		}
+		succeededAny = true
+
+		if res.Status == MatchStatusMatched || res.Status == MatchStatusAmbiguous {
+			return res, nil
+		}
+		if manual.Query != "" && len(res.Candidates) > 0 {
+			return res, nil
+		}
+		if bestResult == nil || (len(bestResult.Candidates) == 0 && len(res.Candidates) > 0) {
+			bestResult = res
+		}
+	}
+
+	if bestResult != nil && len(bestResult.Candidates) > 0 {
+		return bestResult, nil
+	}
+	if lastErr != nil && !succeededAny {
+		return nil, lastErr
+	}
+	if bestResult != nil {
+		// If a secondary provider failed (e.g. 429) while primary found nothing, surface the error
+		// only when primary was public and fallback failed so operators can diagnose rate limits.
+		if lastErr != nil && len(providers) > 1 {
+			return nil, lastErr
+		}
+		return bestResult, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return &SearchResult{
+		SuggestedQuery: baseSuggested,
 		SeasonNumber:   season,
 		EpisodeNumber:  episode,
 		Status:         MatchStatusNotFound,
 		Candidates:     []AnimeCandidate{},
-	}
-	if manual.Query != "" {
-		result.SuggestedQuery = strings.TrimSpace(input.Query)
-	}
-	if len(candidates) == 0 {
-		return result, nil
+	}, nil
+}
+
+func (s *Service) searchWithProvider(
+	ctx context.Context,
+	np namedProvider,
+	candidates []string,
+	parsedMedia parsedName,
+	manual parsedName,
+	isMovie bool,
+	season, episode *int,
+	episodeTitle string,
+	baseSuggested string,
+) (*SearchResult, error) {
+	result := &SearchResult{
+		SuggestedQuery: baseSuggested,
+		SeasonNumber:   season,
+		EpisodeNumber:  episode,
+		Status:         MatchStatusNotFound,
+		Candidates:     []AnimeCandidate{},
 	}
 
 	seenTitles := make(map[string]struct{})
@@ -118,7 +312,7 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 		}
 		queriedCount++
 
-		upstreamCandidates, err := s.client.SearchEpisodes(ctx, normalizedTitle)
+		upstreamCandidates, err := s.searchProviderCached(ctx, np, normalizedTitle)
 		if err != nil {
 			return nil, err
 		}
@@ -148,6 +342,19 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 	}
 
 	return result, nil
+}
+
+func (s *Service) searchProviderCached(ctx context.Context, np namedProvider, query string) ([]AnimeCandidate, error) {
+	cacheKey := np.name + ":" + strings.ToLower(strings.TrimSpace(query))
+	return s.searchCache.GetOrLoad(
+		ctx,
+		cacheKey,
+		s.searchCacheTTL,
+		func(items []AnimeCandidate) bool { return len(items) > 0 },
+		func(loadCtx context.Context) ([]AnimeCandidate, error) {
+			return np.provider.SearchEpisodes(loadCtx, query)
+		},
+	)
 }
 
 func isStructuredMedia(media *MediaMetadata) bool {
@@ -236,11 +443,11 @@ func selectMatchWithOptions(candidates []AnimeCandidate, requestedTitle string, 
 		if candidate.AnimeID <= 0 || len(candidate.Episodes) == 0 {
 			continue
 		}
-		score := titleScore(requestedTitle, candidate.AnimeTitle)
+		score := candidateTitleScore(requestedTitle, candidate)
 		if score == 0 {
 			continue
 		}
-		if opts.preferredFullTitle != "" && titleScore(opts.preferredFullTitle, candidate.AnimeTitle) == 100 {
+		if opts.preferredFullTitle != "" && candidateTitleScore(opts.preferredFullTitle, candidate) == 100 {
 			score = 120
 		}
 
@@ -324,6 +531,16 @@ func matchResult(anime AnimeCandidate, episode EpisodeCandidate) (string, *Match
 	}, episode.EpisodeID
 }
 
+func candidateTitleScore(requested string, candidate AnimeCandidate) int {
+	best := titleScore(requested, candidate.AnimeTitle)
+	for _, alias := range candidate.Aliases {
+		if score := titleScore(requested, alias); score > best {
+			best = score
+		}
+	}
+	return best
+}
+
 func titleScore(requested, candidate string) int {
 	requestedNorm := normalizeMatchTitle(stripSeasonSuffix(requested))
 	candidateNorm := normalizeMatchTitle(stripSeasonSuffix(candidate))
@@ -384,6 +601,7 @@ func stripSeasonSuffix(value string) string {
 }
 
 func extractCandidateSeason(title string) *int {
+	title = strings.TrimSpace(biliRegionSuffixRegexp.ReplaceAllString(title, ""))
 	for _, pattern := range candidateSeasonPatterns {
 		match := pattern.FindStringSubmatch(title)
 		if len(match) < 2 {

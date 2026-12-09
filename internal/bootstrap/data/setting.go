@@ -134,7 +134,10 @@ func InitialSettings() []model.SettingItem {
 		{Key: conf.ProxyTypes, Value: "m3u8,url", Type: conf.TypeText, Group: model.PREVIEW, Flag: model.PRIVATE},
 		{Key: conf.ProxyIgnoreHeaders, Value: "authorization,referer", Type: conf.TypeText, Group: model.PREVIEW, Flag: model.PRIVATE},
 		{Key: conf.DanmakuEnabled, Value: "true", Type: conf.TypeBool, Group: model.PREVIEW, Flag: model.PUBLIC},
-		{Key: conf.DanmakuApiUrl, Value: "https://ddplay-api.930524.xyz/cors/https://api.dandanplay.net", Type: conf.TypeString, Group: model.PREVIEW, Flag: model.PRIVATE, Help: "Base URL of a Dandanplay-compatible API. OpenList appends /api/v2 and never accepts an upstream URL from clients."},
+		{Key: conf.DanmakuPublicFirst, Value: "true", Type: conf.TypeBool, Group: model.PREVIEW, Flag: model.PRIVATE, Help: "Prefer public danmaku APIs (Bilibili + bangumi-data) before falling back to Dandanplay-compatible APIs."},
+		{Key: conf.DanmakuApiUrl, Value: "https://ddplay-api.930524.xyz/cors/https://api.dandanplay.net", Type: conf.TypeString, Group: model.PREVIEW, Flag: model.PRIVATE, Help: "Base URL(s) of Dandanplay-compatible API(s), separated by commas or newlines for fallback. OpenList appends /api/v2 and never accepts an upstream URL from clients."},
+		{Key: conf.DanmakuAppId, Value: "", Type: conf.TypeString, Group: model.PREVIEW, Flag: model.PRIVATE, Help: "Optional Dandanplay API AppId for authenticated direct requests (e.g. https://api.dandanplay.net)."},
+		{Key: conf.DanmakuAppSecret, Value: "", Type: conf.TypeString, Group: model.PREVIEW, Flag: model.PRIVATE, Help: "Optional Dandanplay API AppSecret paired with danmaku_app_id for request signing."},
 		{Key: "external_previews", Value: `{}`, Type: conf.TypeText, Group: model.PREVIEW},
 		{Key: "iframe_previews", Value: `{
 	"doc,docx,xls,xlsx,ppt,pptx": {

@@ -153,6 +153,91 @@ func TestBuildDanmakuSearchInputForwardsPathAndResolvesMultiLevelDirectory(t *te
 	}
 }
 
+func TestBuildDanmakuSearchInputHandlesPercentEncodedAirdatePath(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/search/episodes" {
+			t.Fatalf("path = %q", r.URL.Path)
+		}
+		if got := r.URL.Query().Get("anime"); got != "葬送的芙莉莲" {
+			t.Fatalf("anime query = %q, want 葬送的芙莉莲", got)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"animes": []any{map[string]any{
+				"animeId":    1,
+				"animeTitle": "葬送的芙莉莲",
+				"type":       "tvseries",
+				"episodes": []any{
+					map[string]any{"episodeId": 109, "episodeTitle": "第9话 断头台阿乌拉"},
+				},
+			}},
+		})
+	}))
+	defer server.Close()
+
+	client, err := danmaku.NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	input := buildDanmakuSearchInput(DanmakuSearchReq{
+		Path: "/GDrive/ani/Bangumi/2023-10_葬送的芙莉莲/[S01E09][北宇治字幕组]%20葬送的芙莉莲%20-%20断头台阿乌拉.mp4",
+	})
+	result, err := danmaku.NewService(client).Search(context.Background(), input)
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	if result.Status != danmaku.MatchStatusMatched || result.EpisodeID != 109 || result.SuggestedQuery != "葬送的芙莉莲 S01E09" {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestNewDanmakuServiceCachesInstanceAndSupportsPublicOnly(t *testing.T) {
+	reset := func() {
+		op.Cache.ClearAll()
+		danmakuServiceMu.Lock()
+		cachedDanmakuService = nil
+		cachedDanmakuKey = danmakuServiceKey{}
+		danmakuServiceMu.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
+
+	// Empty danmaku_api_url still works via public provider alone.
+	op.Cache.SetSetting(conf.DanmakuApiUrl, &model.SettingItem{Key: conf.DanmakuApiUrl, Value: ""})
+	op.Cache.SetSetting(conf.DanmakuPublicFirst, &model.SettingItem{Key: conf.DanmakuPublicFirst, Value: "true"})
+
+	svc1, err := newDanmakuService()
+	if err != nil {
+		t.Fatalf("newDanmakuService() public-only error = %v", err)
+	}
+	svc2, err := newDanmakuService()
+	if err != nil {
+		t.Fatalf("newDanmakuService() cached error = %v", err)
+	}
+	if svc1 != svc2 {
+		t.Fatal("expected cached danmaku service instance to be reused")
+	}
+
+	// Changing settings rebuilds the service.
+	op.Cache.SetSetting(conf.DanmakuApiUrl, &model.SettingItem{
+		Key:   conf.DanmakuApiUrl,
+		Value: "https://api.example.com, https://backup.example.com",
+	})
+	svc3, err := newDanmakuService()
+	if err != nil {
+		t.Fatalf("newDanmakuService() multi-url error = %v", err)
+	}
+	if svc3 == svc1 {
+		t.Fatal("expected service instance to rebuild after config change")
+	}
+
+	// Invalid URL still fails cleanly.
+	op.Cache.SetSetting(conf.DanmakuApiUrl, &model.SettingItem{Key: conf.DanmakuApiUrl, Value: "not-a-valid-url"})
+	if _, err := newDanmakuService(); err == nil {
+		t.Fatal("expected error for invalid danmaku_api_url")
+	}
+}
+
 func contextWithUser(ctx context.Context, user *model.User) context.Context {
 	return context.WithValue(ctx, conf.UserKey, user)
 }

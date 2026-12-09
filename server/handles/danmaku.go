@@ -3,6 +3,7 @@ package handles
 import (
 	stdpath "path"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -116,16 +117,67 @@ func requireDanmakuEnabled(c *gin.Context) bool {
 	return false
 }
 
+type danmakuServiceKey struct {
+	apiURL      string
+	appID       string
+	appSecret   string
+	publicFirst bool
+}
+
+var (
+	danmakuServiceMu     sync.Mutex
+	cachedDanmakuKey     danmakuServiceKey
+	cachedDanmakuService *danmaku.Service
+	sharedBilibiliPublic *danmaku.BilibiliPublicClient
+)
+
 func newDanmakuService() (*danmaku.Service, error) {
 	apiURL := strings.TrimSpace(setting.GetStr(conf.DanmakuApiUrl))
-	if apiURL == "" {
-		return nil, errors.New("danmaku api url is empty")
+	appID := strings.TrimSpace(setting.GetStr(conf.DanmakuAppId))
+	appSecret := strings.TrimSpace(setting.GetStr(conf.DanmakuAppSecret))
+	publicFirstRaw := strings.TrimSpace(setting.GetStr(conf.DanmakuPublicFirst))
+	publicFirst := publicFirstRaw == "" || publicFirstRaw == "true" || publicFirstRaw == "1"
+
+	key := danmakuServiceKey{
+		apiURL:      apiURL,
+		appID:       appID,
+		appSecret:   appSecret,
+		publicFirst: publicFirst,
 	}
-	client, err := danmaku.NewClient(apiURL, internalnet.HttpClient())
-	if err != nil {
-		return nil, err
+
+	danmakuServiceMu.Lock()
+	defer danmakuServiceMu.Unlock()
+
+	if cachedDanmakuService != nil && cachedDanmakuKey == key {
+		return cachedDanmakuService, nil
 	}
-	return danmaku.NewService(client), nil
+
+	httpClient := internalnet.HttpClient()
+	if sharedBilibiliPublic == nil {
+		sharedBilibiliPublic = danmaku.NewBilibiliPublicClient(danmaku.BilibiliPublicConfig{}, httpClient)
+	}
+
+	var dandanClient *danmaku.Client
+	if apiURL != "" {
+		client, err := danmaku.NewClientWithConfig(danmaku.ClientConfig{
+			BaseURLs:  danmaku.ParseBaseURLs(apiURL),
+			AppID:     appID,
+			AppSecret: appSecret,
+		}, httpClient)
+		if err != nil {
+			return nil, err
+		}
+		dandanClient = client
+	}
+
+	service := danmaku.NewServiceWithConfig(danmaku.ServiceConfig{
+		PublicProvider:   sharedBilibiliPublic,
+		DandanplayClient: dandanClient,
+		PublicFirst:      publicFirst,
+	})
+	cachedDanmakuKey = key
+	cachedDanmakuService = service
+	return service, nil
 }
 
 func authorizeDanmakuPath(c *gin.Context, reqPath, reqPassword string) bool {

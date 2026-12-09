@@ -50,6 +50,7 @@ type AnimeCandidate struct {
 	Type            string             `json:"type"`
 	TypeDescription string             `json:"type_description"`
 	Episodes        []EpisodeCandidate `json:"episodes"`
+	Aliases         []string           `json:"-"`
 }
 
 type EpisodeCandidate struct {

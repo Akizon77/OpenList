@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 )
 
-const maxBracketCandidates = 2
+const maxAncestorDirs = 4
 
 var (
 	seasonEpisodePattern = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\]()【】（）])(?:s(\d{1,2})[\s._-]*e(\d{1,3})(?:(?:[-~～](?:e|ep)?|(?:e|ep))\d{1,3})*(?:v\d)?|(\d{1,2})x(\d{1,3})(?:[-~～]\d{1,3})?(?:v\d)?)(?:$|[\s._\-\[\]()【】（）])`)
@@ -35,8 +35,13 @@ var (
 	parenYearPattern       = regexp.MustCompile(`\s*[\(（]((?:19|20)\d{2})[\)）]\s*$`)
 	trailingYearPattern    = regexp.MustCompile(`\s+((?:19|20)\d{2})$`)
 
-	packTagPattern        = regexp.MustCompile(`(?:全|共)\s*\d+\s*[话話集回期季]`)
-	airingTagPattern      = regexp.MustCompile(`^(?:(?:\d{4}年)?\d{1,2}月新番|新番|完结|完結|全集|合集|(?:19|20)\d{2})$`)
+	packTagPattern              = regexp.MustCompile(`(?:全|共)\s*\d+\s*[话話集回期季]`)
+	airingTagPattern            = regexp.MustCompile(`^(?:(?:19|20)\d{2}(?:[-._/年]\s*(?:0?[1-9]|1[0-2])(?:月(?:新番)?)?|[Qq][1-4]|年?[春夏秋冬](?:番|新番)?)?|(?:\d{4}年)?\d{1,2}月(?:新番)?|新番|完结|完結|全集|合集)$`)
+	leadingAirdatePrefixPattern = regexp.MustCompile(`^(?:` +
+		`(?:19|20)\d{2}(?:[-._/年]\s*(?:0?[1-9]|1[0-2])(?:月(?:新番)?)?(?:[-._/]\s*(?:0?[1-9]|[12]\d|3[01])日?)?|(?:0[1-9]|1[0-2])|[Qq][1-4]|年?[春夏秋冬](?:番|新番)?)` +
+		`|\((?:19|20)\d{2}(?:[-._/](?:0?[1-9]|1[0-2]))?\)` +
+		`|（(?:19|20)\d{2}(?:[-._/年](?:0?[1-9]|1[0-2])月?)?）` +
+		`)(?:[\s._\-–—－]+|$)`)
 	dimensionTokenPattern = regexp.MustCompile(`^\d{3,4}[xX×]\d{3,4}$`)
 	crc32Pattern          = regexp.MustCompile(`^[0-9A-Fa-f]{8}$`)
 	dateTokenPattern      = regexp.MustCompile(`^(?:19|20)\d{2}[-./]?\d{2}[-./]?\d{2}$`)
@@ -78,7 +83,7 @@ var (
 	}
 
 	specialFolderPattern = regexp.MustCompile(`(?i)^(?:specials?|sp|ova|oad|extras?|特别篇|特別篇|特典|番外篇?|season[\s._-]*0{1,2}|s0{1,2})$`)
-	discFolderPattern    = regexp.MustCompile(`(?i)^(?:cd|disc|disk|part|vol(?:ume)?|bdmv|stream)[\s._-]*\d{0,2}$`)
+	discFolderPattern    = regexp.MustCompile(`(?i)^(?:(?:cd|disc|disk|part|vol(?:ume)?|bdmv|stream)[\s._-]*\d{0,2}|video_ts|main|episodes?|正片|本篇)$`)
 
 	bracketExtraNoiseTokens = map[string]struct{}{
 		"web": {}, "dl": {}, "bd": {}, "raw": {}, "raws": {}, "sub": {}, "subs": {},
@@ -113,12 +118,16 @@ var (
 
 	genericContainers = map[string]struct{}{
 		"video": {}, "videos": {}, "movie": {}, "movies": {}, "tv": {}, "tv shows": {},
-		"series": {}, "anime": {}, "animes": {}, "bangumi": {}, "download": {}, "downloads": {},
-		"episode": {}, "sample": {}, "trailer": {}, "special": {}, "specials": {},
-		"sp": {}, "ova": {}, "oad": {}, "extra": {}, "extras": {},
-		"番剧": {}, "番劇": {}, "动漫": {}, "動漫": {}, "动画": {}, "動畫": {},
-		"电影": {}, "電影": {}, "电视剧": {}, "電視劇": {}, "剧集": {}, "劇集": {},
-		"视频": {}, "視頻": {}, "媒体": {}, "媒體": {}, "资源": {}, "資源": {},
+		"series": {}, "anime": {}, "animes": {}, "ani": {}, "bangumi": {}, "bangumis": {},
+		"animation": {}, "animations": {}, "cartoon": {}, "cartoons": {}, "drama": {}, "dramas": {},
+		"collection": {}, "collections": {}, "media": {}, "download": {}, "downloads": {},
+		"gdrive": {}, "onedrive": {}, "alist": {}, "openlist": {},
+		"episode": {}, "episodes": {}, "sample": {}, "trailer": {}, "special": {}, "specials": {},
+		"sp": {}, "ova": {}, "oad": {}, "extra": {}, "extras": {}, "main": {},
+		"番剧": {}, "番劇": {}, "番剧库": {}, "番劇庫": {}, "动漫": {}, "動漫": {}, "动画": {}, "動畫": {}, "动画库": {}, "動畫庫": {},
+		"电影": {}, "電影": {}, "电视剧": {}, "電視劇": {}, "剧集": {}, "劇集": {}, "影视": {}, "影視": {},
+		"日剧": {}, "日劇": {}, "美剧": {}, "美劇": {}, "韩剧": {}, "韓劇": {}, "国产剧": {}, "國產劇": {},
+		"视频": {}, "視頻": {}, "媒体": {}, "媒體": {}, "资源": {}, "資源": {}, "正片": {}, "本篇": {},
 		"新番": {}, "合集": {}, "全集": {}, "完结": {}, "完結": {},
 	}
 
@@ -189,7 +198,7 @@ func extractAncestorDirs(reqPath, fallbackParent string) []string {
 	var ancestors []string
 	if cleaned != "" {
 		dir := stdpath.Dir(cleaned)
-		for len(ancestors) < maxBracketCandidates {
+		for len(ancestors) < maxAncestorDirs {
 			if dir == "" || dir == "." || dir == "/" {
 				break
 			}
@@ -210,8 +219,8 @@ func extractAncestorDirs(reqPath, fallbackParent string) []string {
 	if fallback != "" && fallback != "." && fallback != "/" {
 		if len(ancestors) == 0 || !strings.EqualFold(fallback, ancestors[0]) {
 			ancestors = append([]string{fallback}, ancestors...)
-			if len(ancestors) > maxBracketCandidates {
-				ancestors = ancestors[:maxBracketCandidates]
+			if len(ancestors) > maxAncestorDirs {
+				ancestors = ancestors[:maxAncestorDirs]
 			}
 		}
 	}
@@ -226,6 +235,7 @@ func parseMediaName(name string, ancestors []string) parsedName {
 			name = name[idx+1:]
 		}
 	}
+	name = strings.TrimSpace(unescapePercentSequences(name))
 	ext := filepath.Ext(name)
 	base := strings.TrimSpace(strings.TrimSuffix(name, ext))
 	base = embyIDPattern.ReplaceAllString(base, "")
@@ -410,6 +420,7 @@ func extractSeriesCandidates(raw string, preferPrefixSplit bool) ([]string, stri
 		queries, _ := expandTitleVariants(bracketTitle, preferPrefixSplit)
 		return queries, epTitle
 	}
+	trimmed = stripLeadingAirdatePrefix(trimmed, true)
 
 	stripped, hadNonNoiseTrailing := stripTrailingNoiseBrackets(trimmed)
 	cutMain := truncateAtTechToken(stripped, true)
@@ -595,36 +606,38 @@ func resolveFolderContext(ancestors []string) (*int, []string) {
 	if len(ancestors) == 0 {
 		return nil, nil
 	}
-	p0 := parseDirInfo(ancestors[0])
-	folderSeason := p0.Season
-
-	if p0.Title != "" && !p0.IsSeasonOrSpecial {
-		return folderSeason, p0.Queries
-	}
-
-	if p0.IsSeasonOrSpecial && len(ancestors) > 1 {
-		p1 := parseDirInfo(ancestors[1])
-		if folderSeason == nil {
-			folderSeason = p1.Season
+	var folderSeason *int
+	for _, dir := range ancestors {
+		info := parseDirInfo(dir)
+		if folderSeason == nil && info.Season != nil {
+			folderSeason = info.Season
 		}
-		if p1.Title != "" && !p1.IsSeasonOrSpecial {
-			return folderSeason, p1.Queries
+		if info.Title != "" && !info.IsSeasonOrSpecial {
+			return folderSeason, info.Queries
+		}
+		if !info.IsSeasonOrSpecial {
+			break
 		}
 	}
-
 	return folderSeason, nil
 }
 
 func parseDirInfo(dir string) dirInfo {
-	dir = embyIDPattern.ReplaceAllString(strings.TrimSpace(dir), "")
+	dir = unescapePercentSequences(strings.TrimSpace(dir))
+	dir = embyIDPattern.ReplaceAllString(dir, "")
 	if dir == "" {
 		return dirInfo{}
 	}
 
 	stripped, _ := stripTrailingNoiseBrackets(dir)
+	stripped = stripLeadingAirdatePrefix(stripped, false)
 	stripped, _ = stripLeadingBrackets(stripped, false)
+	stripped = stripLeadingAirdatePrefix(stripped, false)
 	bare := strings.TrimSpace(stripped)
 
+	if bare == "" {
+		return dirInfo{}
+	}
 	if specialFolderPattern.MatchString(bare) {
 		s := 0
 		return dirInfo{Season: &s, IsSeasonOrSpecial: true}
@@ -656,6 +669,79 @@ func parseDirInfo(dir string) dirInfo {
 		Title:   filtered[0],
 		Queries: filtered,
 		Season:  season,
+	}
+}
+
+// stripLeadingAirdatePrefix removes a leading airdate prefix (e.g. "2023-10_", "2023年10月 ")
+// from folder or title segments. When keepIfEmpty is true, the original string is preserved if
+// stripping would leave an empty result.
+func stripLeadingAirdatePrefix(value string, keepIfEmpty bool) string {
+	trimmed := strings.TrimSpace(value)
+	loc := leadingAirdatePrefixPattern.FindStringIndex(trimmed)
+	if loc == nil {
+		return trimmed
+	}
+	rest := strings.TrimSpace(trimmed[loc[1]:])
+	if rest == "" && keepIfEmpty {
+		return trimmed
+	}
+	return rest
+}
+
+// unescapePercentSequences decodes valid UTF-8 percent-encoded byte runs (such as "%20" or
+// "%E8%91%AC...") while leaving "+" and literal "%" sequences (e.g. "100%") intact.
+func unescapePercentSequences(value string) string {
+	if !strings.ContainsRune(value, '%') {
+		return value
+	}
+	var out strings.Builder
+	out.Grow(len(value))
+	for i := 0; i < len(value); {
+		if value[i] != '%' {
+			out.WriteByte(value[i])
+			i++
+			continue
+		}
+		start := i
+		var decoded []byte
+		valid := true
+		for i+2 < len(value) && value[i] == '%' {
+			hi, ok1 := fromHexDigit(value[i+1])
+			lo, ok2 := fromHexDigit(value[i+2])
+			if !ok1 || !ok2 {
+				break
+			}
+			b := (hi << 4) | lo
+			if b < 0x20 || b == 0x7f {
+				valid = false
+			}
+			decoded = append(decoded, b)
+			i += 3
+		}
+		if len(decoded) > 0 && valid && utf8.Valid(decoded) {
+			out.Write(decoded)
+		} else {
+			if i == start {
+				out.WriteByte(value[i])
+				i++
+			} else {
+				out.WriteString(value[start:i])
+			}
+		}
+	}
+	return out.String()
+}
+
+func fromHexDigit(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
 	}
 }
 
