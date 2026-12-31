@@ -124,58 +124,103 @@ func TestResumeItemsPaginateWithinConfiguredRoot(t *testing.T) {
 	}
 }
 
-func TestResumeItemsBackfillLastPlayedDatesSequentially(t *testing.T) {
-	var active atomic.Int32
-	var maxActive atomic.Int32
-	var detailRequests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/Users/test-user/Items/Resume":
-			_ = json.NewEncoder(w).Encode(listResp{
-				Items: []embyItem{
-					{ID: "item-1", Name: "Episode 1", DateCreated: "2024-01-01T00:00:00Z"},
-					{ID: "item-2", Name: "Episode 2", DateCreated: "2024-01-02T00:00:00Z"},
-				},
-				TotalRecordCount: intPointer(2),
-			})
-		case "/Users/test-user/Items/item-1", "/Users/test-user/Items/item-2":
-			detailRequests.Add(1)
-			current := active.Add(1)
-			for {
-				previous := maxActive.Load()
-				if current <= previous || maxActive.CompareAndSwap(previous, current) {
-					break
+func TestResumeOnlyRequestsLightPages(t *testing.T) {
+	for _, count := range []int{23, 100, 1000, 1001} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				q := r.URL.Query()
+				if r.URL.Path != "/Users/test-user/Items/Resume" || q.Get("EnableImages") != "false" ||
+					q.Get("EnableUserData") != "true" || strings.Contains(q.Get("Fields"), "MediaSources") ||
+					strings.Contains(q.Get("Fields"), "MediaStreams") {
+					t.Errorf("unexpected resume request %s", r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				start, _ := strconv.Atoi(q.Get("StartIndex"))
+				page := listResp{TotalRecordCount: intPointer(count)}
+				for i := start; i < min(start+embyPageSize, count); i++ {
+					id := strconv.Itoa(i)
+					item := embyItem{ID: "e" + id, Type: "Episode", SeriesID: "series" + id, SeriesName: "Same title",
+						SeasonID: "s" + id, ParentIndex: intPointer(2)}
+					if i == embyPageSize {
+						// A different season of the first series on the next page.
+						item.SeriesID = "series0"
+					}
+					page.Items = append(page.Items, item)
+				}
+				_ = json.NewEncoder(w).Encode(page)
+			}))
+			defer server.Close()
+			entries, err := newTestEmby(server).resumeEntries(context.Background(), true)
+			if err != nil || len(entries) != min(count, embyPageSize) || calls.Load() != int32((count+embyPageSize-1)/embyPageSize) {
+				t.Fatalf("entries=%d requests=%d err=%v", len(entries), calls.Load(), err)
+			}
+			for i, entry := range entries {
+				if !entry.IsFolder || entry.ID != "s"+strconv.Itoa(i) || entry.resumeEpisodeID != "e"+strconv.Itoa(i) {
+					t.Fatalf("unexpected entry %d: %+v", i, entry)
 				}
 			}
-			time.Sleep(10 * time.Millisecond)
-			active.Add(-1)
-			lastPlayed := "2026-09-13T10:28:06Z"
-			if r.URL.Path == "/Users/test-user/Items/item-2" {
-				lastPlayed = "2026-09-14T10:28:06Z"
-			}
-			_ = json.NewEncoder(w).Encode(embyItem{
-				ID:       strings.TrimPrefix(r.URL.Path, "/Users/test-user/Items/"),
-				UserData: embyUserData{LastPlayedDate: lastPlayed},
-			})
-		default:
-			t.Errorf("unexpected endpoint: %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer server.Close()
+		})
+	}
+}
 
-	items, err := newTestEmby(server).getResumeItems(context.Background())
-	if err != nil {
-		t.Fatal(err)
+func TestResumeUsesSeriesIDsAcrossPages(t *testing.T) {
+	episode := func(id, series, season string, number int) embyItem {
+		return embyItem{ID: id, Type: "Episode", SeriesID: series, SeasonID: season,
+			SeriesName: "Same title", ParentIndex: intPointer(number)}
 	}
-	if detailRequests.Load() != 2 || maxActive.Load() != 1 {
-		t.Fatalf("detail requests = %d, max active = %d", detailRequests.Load(), maxActive.Load())
-	}
-	if items[0].UserData.LastPlayedDate != "2026-09-13T10:28:06Z" ||
-		items[1].UserData.LastPlayedDate != "2026-09-14T10:28:06Z" {
-		t.Fatalf("resume dates = %#v", []string{
-			items[0].UserData.LastPlayedDate,
-			items[1].UserData.LastPlayedDate,
+	first := episode("e1", "a", "s1", 1)
+	second := episode("e2", "a", "s2", 2)
+	missing := episode("e3", "", "s2", 2)
+	other := episode("e4", "b", "s3", 2)
+	for _, tc := range []struct {
+		name  string
+		items []embyItem
+	}{
+		{"known season on a skipped row", []embyItem{first, second, missing, other}},
+		{"known season on a later page", []embyItem{first, missing, other, second}},
+		{"first episode lacks series ID", []embyItem{missing, other, first, second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if !strings.HasSuffix(r.URL.Path, "/Items/Resume") {
+					t.Errorf("unexpected detail request: %s", r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				start, err := strconv.Atoi(r.URL.Query().Get("StartIndex"))
+				if err != nil || (start != 0 && start != 2) {
+					t.Errorf("unexpected page: %s", r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(listResp{
+					Items: tc.items[start : start+2], TotalRecordCount: intPointer(len(tc.items)),
+				})
+			}))
+			defer server.Close()
+			d := newTestEmby(server)
+			ctx := context.Background()
+			files, err := d.List(ctx, &model.Object{ID: embyResumeFolderID, Path: ResumePath}, model.ListArgs{})
+			if err != nil || len(files) != 2 || calls.Load() != 2 {
+				t.Fatalf("list: %d entries, %d requests, err=%v", len(files), calls.Load(), err)
+			}
+			for i, want := range []embyItem{tc.items[0], other} {
+				entry, ok := files[i].(*resumeEntry)
+				if !ok || !entry.IsDir() || entry.GetID() != want.SeasonID || entry.currentID != want.ID {
+					t.Fatalf("unexpected entry %d: %+v", i, files[i])
+				}
+			}
+			nodes, total, err := d.Search(ctx, driver.DriverSearchArgs{
+				Parent: ResumePath, Keywords: "Same title", Scope: 1, Page: 2, PerPage: 1,
+			})
+			if err != nil || total != 2 || len(nodes) != 1 || nodes[0].Name != files[1].GetName() || calls.Load() != 4 {
+				t.Fatalf("search: %v, total=%d, requests=%d, err=%v", nodes, total, calls.Load(), err)
+			}
 		})
 	}
 }
@@ -194,11 +239,11 @@ func TestPlaybackStopRefreshesResumeDirectory(t *testing.T) {
 				items = nil
 			}
 			_ = json.NewEncoder(w).Encode(listResp{Items: items, TotalRecordCount: intPointer(len(items))})
-		case "/Users/test-user/Items/item-1":
-			_ = json.NewEncoder(w).Encode(embyItem{
-				ID:       "item-1",
-				UserData: embyUserData{LastPlayedDate: "2026-09-15T12:34:56Z"},
-			})
+		case "/Users/test-user/Items":
+			if r.URL.Query().Get("Ids") != "item-1" {
+				t.Errorf("unexpected file lookup: %s", r.URL)
+			}
+			_, _ = w.Write([]byte(`{"Items":[{"Id":"item-1","MediaSources":[{"Container":"mp4"}]}]}`))
 		case "/Sessions/Playing/Stopped":
 			stopped = true
 			w.WriteHeader(http.StatusNoContent)
@@ -243,7 +288,7 @@ func TestResumeSeasonNavigationAndSearch(t *testing.T) {
 	older := episode(1)
 	older.SeasonID = "s1"
 	older.ParentIndex = intPointer(1)
-	older.UserData.LastPlayedDate = "2026-12-28T13:00:00Z"
+	older.UserData.LastPlayedDate = "2026-12-31T13:00:00Z"
 	movie := embyItem{ID: "m", Type: "Movie", Name: "Movie.mkv", UserData: embyUserData{LastPlayedDate: "2026-12-29T13:00:00Z"}}
 	third := episode(3)
 	third.MediaSources = []embyMediaSource{{ID: "source", MediaStreams: []embyMediaStream{
@@ -264,8 +309,13 @@ func TestResumeSeasonNavigationAndSearch(t *testing.T) {
 			if stopped.Load() {
 				current = episode(4)
 			}
-			items = []embyItem{older, movie, current}
+			current.UserData.LastPlayedDate = ""
+			items = []embyItem{current, movie, older}
 		case "/Users/test-user/Items":
+			if q.Get("Ids") == "m" {
+				_, _ = w.Write([]byte(`{"Items":[{"Id":"m","MediaSources":[{"Container":"mkv"}]}]}`))
+				return
+			}
 			if q.Get("ParentId") != "s2" {
 				t.Errorf("unexpected season: %v", q)
 			}
@@ -292,6 +342,7 @@ func TestResumeSeasonNavigationAndSearch(t *testing.T) {
 	d := newTestEmby(server)
 	d.Status = op.WORK
 	d.MountPath = "/resume-navigation"
+	d.OrderBy, d.OrderDirection, d.ExtractFolder = "name", "desc", "back"
 	d.CacheExpiration = 30
 	t.Cleanup(func() { op.Cache.DeleteDirectoryTree(d, "/") })
 	ctx := context.Background()
@@ -364,7 +415,15 @@ func TestResumeMissingSeasonMetadata(t *testing.T) {
 		switch r.URL.Path {
 		case "/Users/test-user/Items/Resume":
 			_, _ = w.Write([]byte(`{"Items":[{"Id":"a","Name":"First","Type":"Episode","UserData":{"LastPlayedDate":"2026-01-01T00:00:00Z"}},{"Id":"b","Name":"Unresolved.mkv","Type":"Episode"}],"TotalRecordCount":2}`))
+		case "/Users/test-user/Items":
+			if r.URL.Query().Get("Ids") != "b" {
+				t.Errorf("unexpected batch %v", r.URL)
+			}
+			_, _ = w.Write([]byte(`{"Items":[{"Id":"b","MediaSources":[{"Container":"mkv"}]}]}`))
 		case "/Users/test-user/Items/a":
+			if strings.Contains(r.URL.Query().Get("Fields"), "MediaSources") {
+				t.Error("season detail should only request basic metadata")
+			}
 			_, _ = w.Write([]byte(`{"Id":"a","SeriesName":"Show","SeriesId":"s","SeasonId":"specials","ParentIndexNumber":0}`))
 		case "/Users/test-user/Items/b":
 			w.WriteHeader(http.StatusNotFound)

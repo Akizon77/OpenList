@@ -12,6 +12,7 @@
 | 功能 | 独立实现 | 同步时重点检查的接入点 |
 | --- | --- | --- |
 | Emby 请求、认证、媒体详情 | `drivers/emby/client.go`、`auth.go`、`items.go` | `driver.go`、`util.go` |
+| Emby 继续观看 | `drivers/emby/resume.go`、`resume_lookup.go` | `internal/driver/driver.go`、`internal/op/fs.go`、`internal/op/cache.go`、`internal/fs/`、`server/handles/fsread.go` |
 | 驱动原生搜索与本地索引融合 | `internal/driver/search.go`、`internal/search/driver_search.go`、`drivers/emby/search.go` | `internal/search/search.go`、`drivers/emby/types.go`、`drivers/emby/util.go`、`server/handles/search.go`、`server/handles/setting.go`、`server/middlewares/search.go`、`server/router.go` |
 | Emby 播放、附属资源、Web 代理 | `drivers/emby/playback.go`、`sidecar.go`、`proxy.go` | `driver.go`、`types.go` |
 | Emby 代理路由与签名 | `server/handles/emby_proxy.go`、`server/middlewares/emby.go`、`internal/sign/emby.go` | `server/router.go`、`server/common/proxy.go`（注意上游已新增 `server/handles/emby.go` 提供 `/@emby` 服务端 API，勿混用） |
@@ -25,6 +26,7 @@
 
 - `internal/search/build.go` 按具体存储容错遍历：目录报错后跳过并继续扫描其余目录与存储；支持按前缀删除的索引后端（DB / Meilisearch）按存储独立提交、部分失败目录按目录级增量同步并保留失败目录旧索引；Bleve 在已有旧索引且存在异常时保留旧索引。
 - Emby 列表分页继续校验 `TotalRecordCount`，避免把异常或截断的响应当成空目录。
+- 继续观看的目录和搜索先用所有分页中已知的 `SeasonId` 补齐对应的 `SeriesId`，再按 Resume 返回顺序聚合。每部剧的首条记录决定当前季和当前集，缺少播放时间时不补查详情。仅单文件批量获取媒体源，按季打开后再取整季。首次列目录和缓存重排都要遵守 `PreserveListOrder`，并将 `preserve_order` 返回给网页。
 - Emby 原生搜索不受存储的 `DisableIndex` 设置影响，与本地索引同时查询并优先保留原生命中。全局索引关闭时仍可调用 `/api/fs/search`，并通过 `/api/public/settings` 返回 `search_available` 供前端展示搜索入口。融合结果未拉取完时，`total` 为估算值。
 - Emby 播放保留原始流优先、可选转码、会话上报、字幕、STRM 与代理签名。
 - `.github/workflows/publish_emby_image.yml` 保留 fork 的前端仓库和镜像发布目标，随 `go.mod` 同步更新 Go 版本。

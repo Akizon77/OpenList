@@ -5,9 +5,9 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -24,6 +24,11 @@ type resumeEntry struct {
 func IsResumeEntry(obj model.Obj) bool {
 	_, ok := model.UnwrapObjName(obj).(*resumeEntry)
 	return ok
+}
+
+func (*Emby) PreserveListOrder(dir string) bool {
+	dir = path.Clean(dir)
+	return dir == ResumePath || path.Dir(dir) == ResumePath
 }
 
 // Remove only hides the selected resume item for this Emby user. Never issue a
@@ -57,20 +62,31 @@ func (it embyItem) needsSeasonDetail() bool {
 	return it.isEpisode() && (it.SeasonID == "" || it.SeriesID == "" || strings.TrimSpace(it.SeriesName) == "" || it.ParentIndex == nil)
 }
 
-func (d *Emby) resumeEntries(ctx context.Context) ([]embyItem, error) {
+func (d *Emby) resumeEntries(ctx context.Context, includeFiles bool) ([]embyItem, error) {
 	items, err := d.getResumeItems(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// A detail lookup can fill in dates the resume endpoint did not sort correctly.
-	slices.SortStableFunc(items, func(a, b embyItem) int {
-		first, _ := time.Parse(time.RFC3339Nano, a.UserData.LastPlayedDate)
-		second, _ := time.Parse(time.RFC3339Nano, b.UserData.LastPlayedDate)
-		return second.Compare(first)
-	})
-	seen := make(map[string]bool)
+	// A season's SeriesId may only appear on a later page or on an episode
+	// we will skip because another season of the same series came first.
+	seriesBySeason := make(map[string]string)
+	for i := range items {
+		it := &items[i]
+		it.ID = strings.TrimSpace(it.ID)
+		if it.ID != "" && !it.IsFolder && it.SeasonID != "" && it.SeriesID != "" && it.isEpisode() {
+			seriesBySeason[it.SeasonID] = it.SeriesID
+		}
+	}
+
+	// Resume order is authoritative, including next episodes without a played date.
+	seenSeries := make(map[string]bool)
+	seenSeasons := make(map[string]bool)
+	canLookup := true
 	entries := make([]embyItem, 0, len(items))
 	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if it.IsFolder || it.ID == "" {
 			continue
 		}
@@ -78,17 +94,26 @@ func (d *Emby) resumeEntries(ctx context.Context) ([]embyItem, error) {
 			entries = append(entries, it)
 			continue
 		}
-		// Some servers omit SeriesId even on detail requests. Only merge
-		// known seasons in that case, never unrelated series with the same title.
-		key := "series:" + it.SeriesID
 		if it.SeriesID == "" {
-			key = "season:" + it.SeasonID
+			it.SeriesID = seriesBySeason[it.SeasonID]
 		}
-		if it.SeriesID != "" || it.SeasonID != "" {
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
+		if seenSeries[it.SeriesID] {
+			continue
+		}
+		if canLookup && it.needsSeasonDetail() && !seenSeasons[it.SeasonID] {
+			canLookup = d.fillResumeSeason(ctx, &it)
+		}
+		// Some servers omit SeriesId on individual rows. Remember both IDs
+		// so a later row with a known series cannot duplicate the same season.
+		duplicate := seenSeries[it.SeriesID] || seenSeasons[it.SeasonID]
+		if it.SeriesID != "" {
+			seenSeries[it.SeriesID] = true
+		}
+		if it.SeasonID != "" {
+			seenSeasons[it.SeasonID] = true
+		}
+		if duplicate {
+			continue
 		}
 		if it.SeasonID != "" && strings.TrimSpace(it.SeriesName) != "" && it.ParentIndex != nil {
 			it = embyItem{
@@ -98,7 +123,10 @@ func (d *Emby) resumeEntries(ctx context.Context) ([]embyItem, error) {
 		}
 		entries = append(entries, it)
 	}
-	return entries, nil
+	if includeFiles && canLookup {
+		d.fillResumeFiles(ctx, entries)
+	}
+	return entries, ctx.Err()
 }
 
 func sortSeason(items []embyItem) {

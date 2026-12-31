@@ -189,7 +189,7 @@ func (d *Emby) resolveItemParentPath(ctx context.Context, item embyItem, id stri
 }
 
 func (d *Emby) searchResume(ctx context.Context, args driver.DriverSearchArgs) ([]model.SearchNode, int64, error) {
-	items, err := d.resumeEntries(ctx)
+	items, err := d.resumeEntries(ctx, args.Scope != 1)
 	if err != nil {
 		return nil, 0, err
 	}

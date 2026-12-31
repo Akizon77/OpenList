@@ -73,11 +73,8 @@ func list(ctx context.Context, storage driver.Driver, path string, args model.Li
 		}
 		// warp obj name
 		wrapObjsName(storage, files)
-		// sort objs
-		if storage.Config().LocalSort {
-			model.SortFiles(files, storage.GetStorage().OrderBy, storage.GetStorage().OrderDirection)
-		}
-		model.ExtractFolder(files, storage.GetStorage().ExtractFolder)
+		preserveOrder := driver.PreserveListOrder(storage, path)
+		sortListing(storage, files, preserveOrder)
 
 		if !args.SkipHook && ctx.Value(conf.SkipHookKey) == nil {
 			// call hooks
@@ -115,7 +112,7 @@ func list(ctx context.Context, storage driver.Driver, path string, args model.Li
 				}
 
 				duration := time.Minute * time.Duration(ttl)
-				Cache.dirCache.SetWithTTL(key, newDirectoryCache(files), duration)
+				Cache.dirCache.SetWithTTL(key, newDirectoryCache(files, preserveOrder), duration)
 			} else {
 				log.Debugf("del cache: %s", key)
 				Cache.deleteDirectoryTree(key)

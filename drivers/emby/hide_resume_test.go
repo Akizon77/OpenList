@@ -107,6 +107,11 @@ func TestResumeHideErrorDoesNotLeakOrRemoveMovie(t *testing.T) {
 		case "GET /Users/test-user/Items/Resume":
 			calls.Add(1)
 			io.WriteString(w, `{"Items":[{"Id":"movie","Name":"Movie.mkv","Type":"Movie","UserData":{"LastPlayedDate":"2026-12-01T12:00:00Z"}}],"TotalRecordCount":1}`)
+		case "GET /Users/test-user/Items":
+			if r.URL.Query().Get("Ids") != "movie" {
+				t.Errorf("unexpected batch: %s", r.URL)
+			}
+			io.WriteString(w, `{"Items":[{"Id":"movie","MediaSources":[{"Container":"mkv"}]}]}`)
 		case "POST /Users/test-user/Items/movie/HideFromResume":
 			http.Error(w, "private-token", 403)
 		default:

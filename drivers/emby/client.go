@@ -76,7 +76,7 @@ func (d *Emby) postJSONWithDevice(ctx context.Context, endpoint string, query ur
 
 func (d *Emby) requestJSON(ctx context.Context, method, endpoint string, query url.Values, payload, out any, action, deviceID string) error {
 	token, _ := d.auth()
-	err := d.doJSONRequest(ctx, method, endpoint, query, payload, token, out, action, deviceID)
+	err := d.doJSONRequest(ctx, method, endpoint, query, payload, token, out, action, deviceID, embyMaxAttempts)
 	if err == nil {
 		return nil
 	}
@@ -90,10 +90,10 @@ func (d *Emby) requestJSON(ctx context.Context, method, endpoint string, query u
 		return err
 	}
 	newToken, _ := d.auth()
-	return d.doJSONRequest(ctx, method, endpoint, query, payload, newToken, out, action, deviceID)
+	return d.doJSONRequest(ctx, method, endpoint, query, payload, newToken, out, action, deviceID, embyMaxAttempts)
 }
 
-func (d *Emby) doJSONRequest(ctx context.Context, method, endpoint string, query url.Values, payload any, token string, out any, action, deviceID string) error {
+func (d *Emby) doJSONRequest(ctx context.Context, method, endpoint string, query url.Values, payload any, token string, out any, action, deviceID string, maxAttempts int) error {
 	u, err := url.Parse(d.URL + endpoint)
 	if err != nil {
 		return err
@@ -120,7 +120,7 @@ func (d *Emby) doJSONRequest(ctx context.Context, method, endpoint string, query
 	}
 
 	var lastErr error
-	for attempt := 1; attempt <= embyMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		retryAfter := ""
 		req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(requestBody))
 		if err != nil {
@@ -157,9 +157,9 @@ func (d *Emby) doJSONRequest(ctx context.Context, method, endpoint string, query
 			retryAfter = resp.Header.Get("Retry-After")
 		}
 
-		if attempt < embyMaxAttempts {
+		if attempt < maxAttempts {
 			delay := embyRetryDelay(attempt, retryAfter)
-			log.WithError(lastErr).Warnf("emby %s transient failure for %s (attempt %d/%d), retrying in %s", action, target, attempt, embyMaxAttempts, delay)
+			log.WithError(lastErr).Warnf("emby %s transient failure for %s (attempt %d/%d), retrying in %s", action, target, attempt, maxAttempts, delay)
 			if err := waitEmbyRetry(ctx, delay); err != nil {
 				return fmt.Errorf("%v; retry wait failed: %w", lastErr, err)
 			}

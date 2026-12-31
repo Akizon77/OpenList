@@ -286,6 +286,10 @@ func TestSearchEmbyResume(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		if r.URL.Path == "/Users/test-user/Items" && r.URL.Query().Get("Ids") == "40,41,42" {
+			_, _ = w.Write([]byte(`{"Items":[{"Id":"42","MediaSources":[{"Container":"mkv"}]},{"Id":"41","MediaSources":[{"Container":"mkv"}]},{"Id":"40","MediaSources":[{"Container":"mkv"}]}]}`))
+			return
+		}
 		if r.URL.Path != "/Users/test-user/Items/Resume" || r.URL.Query().Get("ParentId") != "library" {
 			t.Errorf("unexpected resume request %s", r.URL)
 			w.WriteHeader(http.StatusNotFound)

@@ -89,7 +89,7 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 	)
 	switch parentID {
 	case embyResumeFolderID:
-		items, err = d.resumeEntries(ctx)
+		items, err = d.resumeEntries(ctx, true)
 	case "":
 		items, err = d.getViews(ctx)
 	default:
@@ -119,15 +119,13 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 		})
 	}
 	for _, it := range items {
-		modified := time.Now()
-		modifiedDate := it.DateCreated
-		if parentID == embyResumeFolderID && it.UserData.LastPlayedDate != "" {
-			modifiedDate = it.UserData.LastPlayedDate
-		}
-		if modifiedDate != "" {
-			if t, parseErr := time.Parse(time.RFC3339Nano, modifiedDate); parseErr == nil {
-				modified = t
+		modified, parseErr := time.Parse(time.RFC3339Nano, it.DateCreated)
+		if parentID == embyResumeFolderID {
+			if played, err := time.Parse(time.RFC3339Nano, it.UserData.LastPlayedDate); err == nil && !played.IsZero() {
+				modified = played
 			}
+		} else if parseErr != nil && currentID == "" {
+			modified = time.Now()
 		}
 
 		id := strings.TrimSpace(it.ID)

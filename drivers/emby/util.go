@@ -1,7 +1,6 @@
 package emby
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -13,7 +12,9 @@ var episodeCodeRegexp = regexp.MustCompile(`(?i)\bS\d{1,2}E\d{1,2}\b`)
 
 const (
 	embyPageSize         = 1000
-	embyItemFields       = "Path,Size,DateCreated,SeriesName,IndexNumber,ParentIndexNumber,MediaSources,MediaStreams"
+	embyBasicFields      = "Path,Size,DateCreated,SeriesName,IndexNumber,ParentIndexNumber"
+	embyItemFields       = embyBasicFields + ",MediaSources,MediaStreams"
+	embyResumeFields     = embyBasicFields + ",Type,SeriesId,SeasonId,UserData"
 	embyResumeFolderID   = "emby-resume"
 	embyResumeFolderName = "继续观看"
 	ResumePath           = "/" + embyResumeFolderName
@@ -35,30 +36,12 @@ func (d *Emby) getResumeItems(ctx context.Context) ([]embyItem, error) {
 	}
 	query.Set("Recursive", "true")
 	query.Set("MediaTypes", "Video")
-	query.Set("Fields", embyItemFields+",Type,SeriesId,SeasonId,UserData")
+	query.Set("Fields", embyResumeFields)
+	query.Set("EnableImages", "false")
+	query.Set("EnableUserData", "true")
 	query.Set("SortBy", "DatePlayed")
 	query.Set("SortOrder", "Descending")
-	items, err := d.getPagedItems(ctx, "/Users/"+userID+"/Items/Resume", query)
-	if err != nil {
-		return nil, err
-	}
-	for i := range items {
-		it := &items[i]
-		if it.IsFolder || it.ID == "" || (it.UserData.LastPlayedDate != "" && !it.needsSeasonDetail()) {
-			continue
-		}
-		detail, detailErr := d.getItemDetail(ctx, it.ID)
-		if detailErr != nil {
-			continue
-		}
-		it.UserData.LastPlayedDate = cmp.Or(it.UserData.LastPlayedDate, detail.UserData.LastPlayedDate)
-		it.Type = cmp.Or(it.Type, detail.Type)
-		it.SeriesID = cmp.Or(it.SeriesID, detail.SeriesID)
-		it.SeasonID = cmp.Or(it.SeasonID, detail.SeasonID)
-		it.SeriesName = cmp.Or(strings.TrimSpace(it.SeriesName), detail.SeriesName)
-		it.ParentIndex = cmp.Or(it.ParentIndex, detail.ParentIndex)
-	}
-	return items, nil
+	return d.getPagedItems(ctx, "/Users/"+userID+"/Items/Resume", query)
 }
 
 func (d *Emby) getPagedItems(ctx context.Context, endpoint string, query url.Values) ([]embyItem, error) {

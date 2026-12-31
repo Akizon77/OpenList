@@ -52,6 +52,11 @@ func TestHideEmbyResumeValidatesBatchAndScope(t *testing.T) {
 		case "POST /Users/test/Items/ep3/HideFromResume":
 			seriesWrites.Add(1)
 			w.WriteHeader(204)
+		case "GET /Users/test/Items":
+			if r.URL.Query().Get("Ids") != "movie" {
+				t.Errorf("unexpected batch: %s", r.URL)
+			}
+			io.WriteString(w, `{"Items":[{"Id":"movie","MediaSources":[{"Container":"mkv"}]}]}`)
 		case "POST /Users/test/Items/movie/HideFromResume":
 			movieWrites.Add(1)
 			w.WriteHeader(204)
@@ -107,6 +112,14 @@ func TestHideEmbyResumeValidatesBatchAndScope(t *testing.T) {
 	rows := toObjsResp(entries, dir, false)
 	if len(rows) != 2 || !rows[0].IsResumeEntry || !rows[1].IsResumeEntry {
 		t.Fatalf("missing resume metadata: %+v", rows)
+	}
+	resp := invokeHandler(t, user, map[string]any{"path": dir, "page": 2, "per_page": 1}, FsListSplit)
+	var list struct {
+		Code int        `json:"code"`
+		Data FsListResp `json:"data"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &list); err != nil || list.Code != 200 || !list.Data.PreserveOrder || list.Data.Total != 2 || len(list.Data.Content) != 1 || list.Data.Content[0].Name != movie {
+		t.Fatalf("unexpected paginated resume listing: %s", resp.Body.String())
 	}
 	check(200, dir, movie, season, movie)
 	if movieWrites.Load() != 1 || seriesWrites.Load() != 1 {

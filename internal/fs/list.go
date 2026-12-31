@@ -3,6 +3,7 @@ package fs
 import (
 	"context"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
@@ -13,13 +14,13 @@ import (
 )
 
 // List files
-func list(ctx context.Context, path string, args *ListArgs) ([]model.Obj, error) {
+func list(ctx context.Context, path string, args *ListArgs) ([]model.Obj, driver.Driver, string, error) {
 	meta, _ := ctx.Value(conf.MetaKey).(*model.Meta)
 	user, _ := ctx.Value(conf.UserKey).(*model.User)
 	virtualFiles := op.GetStorageVirtualFilesWithDetailsByPath(ctx, path, !args.WithStorageDetails, args.Refresh, "")
 	storage, actualPath, err := op.GetStorageAndActualPath(path)
 	if err != nil && len(virtualFiles) == 0 {
-		return nil, errors.WithMessage(err, "failed get storage")
+		return nil, nil, "", errors.WithMessage(err, "failed get storage")
 	}
 
 	var _objs []model.Obj
@@ -34,7 +35,7 @@ func list(ctx context.Context, path string, args *ListArgs) ([]model.Obj, error)
 				log.Errorf("fs/list: %+v", err)
 			}
 			if len(virtualFiles) == 0 {
-				return nil, errors.WithMessage(err, "failed get objs")
+				return nil, nil, "", errors.WithMessage(err, "failed get objs")
 			}
 		}
 	}
@@ -45,7 +46,7 @@ func list(ctx context.Context, path string, args *ListArgs) ([]model.Obj, error)
 	}
 	objs := om.Merge(_objs, virtualFiles...)
 	objs, err = filterReadableObjs(objs, user, path, meta)
-	return objs, err
+	return objs, storage, actualPath, err
 }
 
 func filterReadableObjs(objs []model.Obj, user *model.User, reqPath string, parentMeta *model.Meta) ([]model.Obj, error) {

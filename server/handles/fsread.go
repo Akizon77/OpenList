@@ -8,6 +8,7 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/emby"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -50,6 +51,7 @@ type ObjResp struct {
 }
 
 type FsListResp struct {
+	PreserveOrder      bool      `json:"preserve_order,omitempty"`
 	Content            []ObjResp `json:"content"`
 	Total              int64     `json:"total"`
 	Readme             string    `json:"readme"`
@@ -101,7 +103,7 @@ func FsList(c *gin.Context, req *ListReq, user *model.User) {
 		common.ErrorStrResp(c, "Refresh without permission", 403)
 		return
 	}
-	objs, err := fs.List(c.Request.Context(), reqPath, &fs.ListArgs{
+	objs, storage, actualPath, err := fs.ListWithStorage(c.Request.Context(), reqPath, &fs.ListArgs{
 		Refresh:            req.Refresh,
 		WithStorageDetails: !user.IsGuest() && !setting.GetBool(conf.HideStorageDetails),
 	})
@@ -111,14 +113,17 @@ func FsList(c *gin.Context, req *ListReq, user *model.User) {
 	}
 	total, objs := pagination(objs, &req.PageReq)
 	provider := "unknown"
+	preserveOrder := false
 	var directUploadTools []string
-	if storage, err := fs.GetStorage(reqPath, &fs.GetStoragesArgs{}); err == nil {
+	if storage != nil {
 		provider = storage.GetStorage().Driver
+		preserveOrder = driver.PreserveListOrder(storage, actualPath)
 		if canWriteContentAtPath {
 			directUploadTools = op.GetDirectUploadTools(storage)
 		}
 	}
 	common.SuccessResp(c, FsListResp{
+		PreserveOrder:      preserveOrder,
 		Content:            toObjsResp(objs, reqPath, isEncrypt(meta, reqPath)),
 		Total:              int64(total),
 		Readme:             getReadme(meta, reqPath),

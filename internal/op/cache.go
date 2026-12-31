@@ -158,7 +158,8 @@ type directoryCache struct {
 	sorted []model.Obj
 	mu     sync.RWMutex
 
-	dirtyFlags uint8
+	preserveOrder bool
+	dirtyFlags    uint8
 }
 
 const (
@@ -166,12 +167,24 @@ const (
 	dirtyUpdate                   // 对象更新：需要执行 full sort + extract
 )
 
-func newDirectoryCache(objs []model.Obj) *directoryCache {
+func sortListing(meta driver.Meta, files []model.Obj, preserveOrder bool) {
+	if preserveOrder {
+		return
+	}
+	storage := meta.GetStorage()
+	if meta.Config().LocalSort {
+		model.SortFiles(files, storage.OrderBy, storage.OrderDirection)
+	}
+	model.ExtractFolder(files, storage.ExtractFolder)
+}
+
+func newDirectoryCache(objs []model.Obj, preserveOrder bool) *directoryCache {
 	sorted := make([]model.Obj, len(objs))
 	copy(sorted, objs)
 	return &directoryCache{
-		objs:   objs,
-		sorted: sorted,
+		objs:          objs,
+		sorted:        sorted,
+		preserveOrder: preserveOrder,
 	}
 }
 
@@ -217,11 +230,7 @@ func (dc *directoryCache) GetSortedObjects(meta driver.Meta) []model.Obj {
 	copy(sorted, dc.objs)
 	dc.sorted = sorted
 	if dc.dirtyFlags&dirtyUpdate != 0 {
-		storage := meta.GetStorage()
-		if meta.Config().LocalSort {
-			model.SortFiles(sorted, storage.OrderBy, storage.OrderDirection)
-		}
-		model.ExtractFolder(sorted, storage.ExtractFolder)
+		sortListing(meta, sorted, dc.preserveOrder)
 	}
 	dc.dirtyFlags = 0
 	return sorted

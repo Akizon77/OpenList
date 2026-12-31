@@ -39,6 +39,17 @@ type Reader interface {
 	Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error)
 }
 
+// ListOrderPreserver opts individual storage-relative directories out of
+// local sorting and folder extraction.
+type ListOrderPreserver interface {
+	PreserveListOrder(path string) bool
+}
+
+func PreserveListOrder(meta Meta, path string) bool {
+	p, ok := meta.(ListOrderPreserver)
+	return ok && p.PreserveListOrder(path)
+}
+
 type GetRooter interface {
 	GetRoot(ctx context.Context) (model.Obj, error)
 }

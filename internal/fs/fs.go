@@ -25,14 +25,21 @@ type ListArgs struct {
 }
 
 func List(ctx context.Context, path string, args *ListArgs) ([]model.Obj, error) {
-	res, err := list(ctx, path, args)
+	res, _, _, err := ListWithStorage(ctx, path, args)
+	return res, err
+}
+
+// ListWithStorage returns the storage and relative path used for this listing.
+// Resolving the path again can select a different driver on balanced mounts.
+func ListWithStorage(ctx context.Context, path string, args *ListArgs) ([]model.Obj, driver.Driver, string, error) {
+	res, storage, actualPath, err := list(ctx, path, args)
 	if err != nil {
 		if !args.NoLog {
 			log.Errorf("failed list %s: %+v", path, err)
 		}
-		return nil, err
+		return nil, nil, "", err
 	}
-	return res, nil
+	return res, storage, actualPath, nil
 }
 
 type GetArgs struct {
