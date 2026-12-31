@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func assertFullBrowserHeaders(t *testing.T, r *http.Request, expectBilibiliSite bool, wantAccept string) {
@@ -518,4 +519,170 @@ func TestEndpointURLForPreservesNestedProxyScheme(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stubEpisodeProvider struct {
+	searchFn func(ctx context.Context, query string) ([]AnimeCandidate, error)
+}
+
+func (s *stubEpisodeProvider) SearchEpisodes(ctx context.Context, query string) ([]AnimeCandidate, error) {
+	return s.searchFn(ctx, query)
+}
+
+func (s *stubEpisodeProvider) Comments(context.Context, int64) (CommentsResult, error) {
+	return CommentsResult{}, nil
+}
+
+func TestServiceParallelPublicSearchPriorityAndTimeout(t *testing.T) {
+	biliEpID := bilibiliEpisodeIDBase + 1001
+	animekoEpID := animekoEpisodeIDBase + 2002
+
+	biliHit := []AnimeCandidate{{
+		AnimeID:         bilibiliAnimeIDBase + 10,
+		AnimeTitle:      "测试动画",
+		Type:            "tvseries",
+		TypeDescription: "Bilibili",
+		Episodes:        []EpisodeCandidate{{EpisodeID: biliEpID, EpisodeTitle: "第1话"}},
+	}}
+	animekoHit := []AnimeCandidate{{
+		AnimeID:         animekoAnimeIDBase + 20,
+		AnimeTitle:      "测试动画",
+		Type:            "tvseries",
+		TypeDescription: "Animeko",
+		Episodes:        []EpisodeCandidate{{EpisodeID: animekoEpID, EpisodeTitle: "第1话"}},
+	}}
+	input := SearchInput{
+		Path:  "/Anime/测试动画/S01E01.mp4",
+		Media: &MediaMetadata{Name: "S01E01.mp4", ParentName: "测试动画"},
+	}
+
+	t.Run("prefers Bilibili when Bilibili finishes within priority window even if Animeko is faster", func(t *testing.T) {
+		svc := NewServiceWithConfig(ServiceConfig{
+			PublicProvider: &stubEpisodeProvider{searchFn: func(ctx context.Context, _ string) ([]AnimeCandidate, error) {
+				time.Sleep(50 * time.Millisecond)
+				return biliHit, nil
+			}},
+			AnimekoProvider: &stubEpisodeProvider{searchFn: func(ctx context.Context, _ string) ([]AnimeCandidate, error) {
+				time.Sleep(10 * time.Millisecond)
+				return animekoHit, nil
+			}},
+			PublicFirst:           true,
+			PublicPriorityTimeout: 250 * time.Millisecond,
+		})
+
+		res, err := svc.Search(context.Background(), input)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if res.Status != MatchStatusMatched || res.EpisodeID != biliEpID {
+			t.Fatalf("got episode %d (status=%s), want Bilibili episode %d", res.EpisodeID, res.Status, biliEpID)
+		}
+	})
+
+	t.Run("falls back to Animeko immediately at priority timeout when Bilibili stalls", func(t *testing.T) {
+		svc := NewServiceWithConfig(ServiceConfig{
+			PublicProvider: &stubEpisodeProvider{searchFn: func(ctx context.Context, _ string) ([]AnimeCandidate, error) {
+				select {
+				case <-time.After(800 * time.Millisecond):
+					return biliHit, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}},
+			AnimekoProvider: &stubEpisodeProvider{searchFn: func(ctx context.Context, _ string) ([]AnimeCandidate, error) {
+				time.Sleep(10 * time.Millisecond)
+				return animekoHit, nil
+			}},
+			PublicFirst:           true,
+			PublicPriorityTimeout: 100 * time.Millisecond,
+		})
+
+		start := time.Now()
+		res, err := svc.Search(context.Background(), input)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if res.Status != MatchStatusMatched || res.EpisodeID != animekoEpID {
+			t.Fatalf("got episode %d (status=%s), want Animeko episode %d", res.EpisodeID, res.Status, animekoEpID)
+		}
+		if elapsed > 400*time.Millisecond {
+			t.Fatalf("elapsed = %s, expected cut off around 100ms priority timeout", elapsed)
+		}
+	})
+
+	t.Run("returns Animeko immediately when Bilibili misses quickly before priority timeout", func(t *testing.T) {
+		svc := NewServiceWithConfig(ServiceConfig{
+			PublicProvider: &stubEpisodeProvider{searchFn: func(ctx context.Context, _ string) ([]AnimeCandidate, error) {
+				time.Sleep(30 * time.Millisecond)
+				return nil, nil
+			}},
+			AnimekoProvider: &stubEpisodeProvider{searchFn: func(ctx context.Context, _ string) ([]AnimeCandidate, error) {
+				time.Sleep(10 * time.Millisecond)
+				return animekoHit, nil
+			}},
+			PublicFirst:           true,
+			PublicPriorityTimeout: 1 * time.Second,
+		})
+
+		start := time.Now()
+		res, err := svc.Search(context.Background(), input)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if res.Status != MatchStatusMatched || res.EpisodeID != animekoEpID {
+			t.Fatalf("got episode %d, want Animeko episode %d", res.EpisodeID, animekoEpID)
+		}
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("elapsed = %s, should not wait full 1s timeout after Bilibili missed", elapsed)
+		}
+	})
+
+	t.Run("cuts off stalled Bilibili at priority timeout and falls through to Dandanplay when Animeko misses", func(t *testing.T) {
+		dandanServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"animes": []any{
+					map[string]any{
+						"animeId":    88,
+						"animeTitle": "测试动画",
+						"episodes":   []any{map[string]any{"episodeId": 8801, "episodeTitle": "第1话"}},
+					},
+				},
+			})
+		}))
+		defer dandanServer.Close()
+
+		svc := NewServiceWithConfig(ServiceConfig{
+			PublicProvider: &stubEpisodeProvider{searchFn: func(ctx context.Context, _ string) ([]AnimeCandidate, error) {
+				select {
+				case <-time.After(800 * time.Millisecond):
+					return biliHit, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}},
+			AnimekoProvider: &stubEpisodeProvider{searchFn: func(ctx context.Context, _ string) ([]AnimeCandidate, error) {
+				time.Sleep(10 * time.Millisecond)
+				return nil, nil
+			}},
+			DandanplayClient:      newTestClient(t, dandanServer),
+			PublicFirst:           true,
+			PublicPriorityTimeout: 100 * time.Millisecond,
+		})
+
+		start := time.Now()
+		res, err := svc.Search(context.Background(), input)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Search() error = %v", err)
+		}
+		if res.Status != MatchStatusMatched || res.EpisodeID != 8801 {
+			t.Fatalf("got episode %d, want Dandanplay episode 8801", res.EpisodeID)
+		}
+		if elapsed > 400*time.Millisecond {
+			t.Fatalf("elapsed = %s, expected cut off around 100ms before Dandanplay fallback", elapsed)
+		}
+	})
 }

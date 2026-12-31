@@ -13,11 +13,12 @@ import (
 )
 
 const (
-	maxSearchQueries        = 4
-	defaultSearchCacheTTL   = 30 * time.Minute
-	defaultCommentsCacheTTL = 6 * time.Hour
-	defaultSearchCacheSize  = 512
-	defaultCommentCacheSize = 256
+	maxSearchQueries             = 4
+	defaultPublicPriorityTimeout = 2 * time.Second
+	defaultSearchCacheTTL        = 30 * time.Minute
+	defaultCommentsCacheTTL      = 6 * time.Hour
+	defaultSearchCacheSize       = 512
+	defaultCommentCacheSize      = 256
 )
 
 var (
@@ -50,23 +51,25 @@ type EpisodeProvider interface {
 
 // ServiceConfig configures a multi-source danmaku Service with caching and provider priority.
 type ServiceConfig struct {
-	PublicProvider   EpisodeProvider
-	AnimekoProvider  EpisodeProvider
-	DandanplayClient *Client
-	PublicFirst      bool
-	SearchCacheTTL   time.Duration
-	CommentsCacheTTL time.Duration
+	PublicProvider        EpisodeProvider
+	AnimekoProvider       EpisodeProvider
+	DandanplayClient      *Client
+	PublicFirst           bool
+	PublicPriorityTimeout time.Duration
+	SearchCacheTTL        time.Duration
+	CommentsCacheTTL      time.Duration
 }
 
 type Service struct {
-	client           *Client
-	publicProvider   EpisodeProvider
-	animekoProvider  EpisodeProvider
-	publicFirst      bool
-	searchCacheTTL   time.Duration
-	commentsCacheTTL time.Duration
-	searchCache      *ttlCache[[]AnimeCandidate]
-	commentsCache    *ttlCache[CommentsResult]
+	client                *Client
+	publicProvider        EpisodeProvider
+	animekoProvider       EpisodeProvider
+	publicFirst           bool
+	publicPriorityTimeout time.Duration
+	searchCacheTTL        time.Duration
+	commentsCacheTTL      time.Duration
+	searchCache           *ttlCache[[]AnimeCandidate]
+	commentsCache         *ttlCache[CommentsResult]
 }
 
 func NewService(client *Client) *Service {
@@ -78,6 +81,10 @@ func NewService(client *Client) *Service {
 // NewServiceWithConfig creates a danmaku Service that coordinates public APIs and Dandanplay
 // fallbacks with in-memory TTL caching and singleflight deduplication.
 func NewServiceWithConfig(cfg ServiceConfig) *Service {
+	publicPriorityTimeout := cfg.PublicPriorityTimeout
+	if publicPriorityTimeout <= 0 {
+		publicPriorityTimeout = defaultPublicPriorityTimeout
+	}
 	searchTTL := cfg.SearchCacheTTL
 	if searchTTL <= 0 {
 		searchTTL = defaultSearchCacheTTL
@@ -87,14 +94,15 @@ func NewServiceWithConfig(cfg ServiceConfig) *Service {
 		commentsTTL = defaultCommentsCacheTTL
 	}
 	return &Service{
-		client:           cfg.DandanplayClient,
-		publicProvider:   cfg.PublicProvider,
-		animekoProvider:  cfg.AnimekoProvider,
-		publicFirst:      cfg.PublicFirst,
-		searchCacheTTL:   searchTTL,
-		commentsCacheTTL: commentsTTL,
-		searchCache:      newTTLCache[[]AnimeCandidate](defaultSearchCacheSize),
-		commentsCache:    newTTLCache[CommentsResult](defaultCommentCacheSize),
+		client:                cfg.DandanplayClient,
+		publicProvider:        cfg.PublicProvider,
+		animekoProvider:       cfg.AnimekoProvider,
+		publicFirst:           cfg.PublicFirst,
+		publicPriorityTimeout: publicPriorityTimeout,
+		searchCacheTTL:        searchTTL,
+		commentsCacheTTL:      commentsTTL,
+		searchCache:           newTTLCache[[]AnimeCandidate](defaultSearchCacheSize),
+		commentsCache:         newTTLCache[CommentsResult](defaultCommentCacheSize),
 	}
 }
 
@@ -225,37 +233,106 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 	var bestResult *SearchResult
 	var lastErr error
 	var succeededAny bool
+	isManual := manual.Query != ""
 
-	for _, np := range providers {
-		res, err := s.searchWithProvider(
-			ctx,
-			np,
-			candidates,
-			parsedMedia,
-			manual,
-			isMovie,
-			season,
-			episode,
-			episodeTitle,
-			baseSuggested,
-		)
+	updateBest := func(res *SearchResult, err error) bool {
 		if err != nil {
 			lastErr = err
-			if ctx.Err() != nil {
-				return nil, err
-			}
-			continue
+			return false
 		}
 		succeededAny = true
-
-		if res.Status == MatchStatusMatched || res.Status == MatchStatusAmbiguous {
-			return res, nil
-		}
-		if manual.Query != "" && len(res.Candidates) > 0 {
-			return res, nil
+		if isAcceptedSearchResult(res, isManual) {
+			return true
 		}
 		if bestResult == nil || (len(bestResult.Candidates) == 0 && len(res.Candidates) > 0) {
 			bestResult = res
+		}
+		return false
+	}
+
+	runPublicGroup := func(hasFallback bool) (*SearchResult, error, bool) {
+		switch {
+		case s.publicProvider != nil && s.animekoProvider != nil:
+			res, accepted, groupBest, groupErr, groupSucceeded := s.searchPublicParallel(
+				ctx,
+				namedProvider{name: "public", provider: s.publicProvider},
+				namedProvider{name: "animeko", provider: s.animekoProvider},
+				candidates,
+				parsedMedia,
+				manual,
+				isMovie,
+				season,
+				episode,
+				episodeTitle,
+				baseSuggested,
+				hasFallback,
+			)
+			if accepted {
+				return res, nil, true
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err(), true
+			}
+			if groupSucceeded {
+				succeededAny = true
+			}
+			if groupBest != nil && (bestResult == nil || (len(bestResult.Candidates) == 0 && len(groupBest.Candidates) > 0)) {
+				bestResult = groupBest
+			}
+			if groupErr != nil {
+				lastErr = groupErr
+			}
+			return nil, nil, false
+		case s.publicProvider != nil:
+			res, err := s.searchWithProvider(ctx, namedProvider{name: "public", provider: s.publicProvider}, candidates, parsedMedia, manual, isMovie, season, episode, episodeTitle, baseSuggested)
+			if err != nil && ctx.Err() != nil {
+				return nil, err, true
+			}
+			if updateBest(res, err) {
+				return res, nil, true
+			}
+			return nil, nil, false
+		case s.animekoProvider != nil:
+			res, err := s.searchWithProvider(ctx, namedProvider{name: "animeko", provider: s.animekoProvider}, candidates, parsedMedia, manual, isMovie, season, episode, episodeTitle, baseSuggested)
+			if err != nil && ctx.Err() != nil {
+				return nil, err, true
+			}
+			if updateBest(res, err) {
+				return res, nil, true
+			}
+			return nil, nil, false
+		default:
+			return nil, nil, false
+		}
+	}
+
+	runDandan := func() (*SearchResult, error, bool) {
+		if s.client == nil {
+			return nil, nil, false
+		}
+		res, err := s.searchWithProvider(ctx, namedProvider{name: "dandanplay", provider: s.client}, candidates, parsedMedia, manual, isMovie, season, episode, episodeTitle, baseSuggested)
+		if err != nil && ctx.Err() != nil {
+			return nil, err, true
+		}
+		if updateBest(res, err) {
+			return res, nil, true
+		}
+		return nil, nil, false
+	}
+
+	if s.publicFirst {
+		if res, err, done := runPublicGroup(s.client != nil); done {
+			return res, err
+		}
+		if res, err, done := runDandan(); done {
+			return res, err
+		}
+	} else {
+		if res, err, done := runDandan(); done {
+			return res, err
+		}
+		if res, err, done := runPublicGroup(false); done {
+			return res, err
 		}
 	}
 
@@ -283,6 +360,132 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (*SearchResult,
 		Status:         MatchStatusNotFound,
 		Candidates:     []AnimeCandidate{},
 	}, nil
+}
+
+func isAcceptedSearchResult(res *SearchResult, isManual bool) bool {
+	if res == nil {
+		return false
+	}
+	if res.Status == MatchStatusMatched || res.Status == MatchStatusAmbiguous {
+		return true
+	}
+	return isManual && len(res.Candidates) > 0
+}
+
+type providerSearchOutcome struct {
+	res *SearchResult
+	err error
+}
+
+// searchPublicParallel queries Bilibili and Animeko concurrently while giving Bilibili
+// a bounded priority window (default 2s). If Bilibili matches before the window expires
+// it wins immediately; if Bilibili misses or exceeds the priority window, Animeko's
+// match is returned immediately without waiting on a slow Bilibili response.
+func (s *Service) searchPublicParallel(
+	ctx context.Context,
+	biliProvider namedProvider,
+	animekoProvider namedProvider,
+	candidates []string,
+	parsedMedia parsedName,
+	manual parsedName,
+	isMovie bool,
+	season, episode *int,
+	episodeTitle string,
+	baseSuggested string,
+	hasFallback bool,
+) (acceptedRes *SearchResult, accepted bool, bestPartial *SearchResult, groupErr error, succeeded bool) {
+	isManual := manual.Query != ""
+
+	biliCtx, biliCancel := context.WithCancel(ctx)
+	defer biliCancel()
+	aniCtx, aniCancel := context.WithCancel(ctx)
+	defer aniCancel()
+
+	biliCh := make(chan providerSearchOutcome, 1)
+	aniCh := make(chan providerSearchOutcome, 1)
+
+	go func() {
+		res, err := s.searchWithProvider(biliCtx, biliProvider, candidates, parsedMedia, manual, isMovie, season, episode, episodeTitle, baseSuggested)
+		biliCh <- providerSearchOutcome{res: res, err: err}
+	}()
+	go func() {
+		res, err := s.searchWithProvider(aniCtx, animekoProvider, candidates, parsedMedia, manual, isMovie, season, episode, episodeTitle, baseSuggested)
+		aniCh <- providerSearchOutcome{res: res, err: err}
+	}()
+
+	priorityTimer := time.NewTimer(s.publicPriorityTimeout)
+	defer priorityTimer.Stop()
+
+	var (
+		biliDone        bool
+		biliOut         providerSearchOutcome
+		aniDone         bool
+		aniOut          providerSearchOutcome
+		priorityExpired bool
+	)
+
+loop:
+	for !(biliDone && aniDone) {
+		var timerCh <-chan time.Time
+		if !priorityExpired && !biliDone {
+			timerCh = priorityTimer.C
+		}
+
+		select {
+		case out := <-biliCh:
+			biliDone = true
+			biliOut = out
+			if out.err == nil && isAcceptedSearchResult(out.res, isManual) {
+				return out.res, true, nil, nil, true
+			}
+			if aniDone && aniOut.err == nil && isAcceptedSearchResult(aniOut.res, isManual) {
+				return aniOut.res, true, nil, nil, true
+			}
+
+		case out := <-aniCh:
+			aniDone = true
+			aniOut = out
+			if out.err == nil && isAcceptedSearchResult(out.res, isManual) && (biliDone || priorityExpired) {
+				return out.res, true, nil, nil, true
+			}
+			if priorityExpired && !biliDone && hasFallback {
+				break loop
+			}
+
+		case <-timerCh:
+			priorityExpired = true
+			if aniDone {
+				if aniOut.err == nil && isAcceptedSearchResult(aniOut.res, isManual) {
+					return aniOut.res, true, nil, nil, true
+				}
+				if hasFallback {
+					break loop
+				}
+			}
+
+		case <-ctx.Done():
+			return nil, false, nil, ctx.Err(), false
+		}
+	}
+
+	if biliDone && biliOut.err == nil {
+		succeeded = true
+		bestPartial = biliOut.res
+	}
+	if aniDone && aniOut.err == nil {
+		succeeded = true
+		if bestPartial == nil || (len(bestPartial.Candidates) == 0 && aniOut.res != nil && len(aniOut.res.Candidates) > 0) {
+			bestPartial = aniOut.res
+		}
+	}
+	if !succeeded {
+		if aniDone && aniOut.err != nil {
+			groupErr = aniOut.err
+		} else if biliDone && biliOut.err != nil {
+			groupErr = biliOut.err
+		}
+	}
+	return nil, false, bestPartial, groupErr, succeeded
 }
 
 func (s *Service) searchWithProvider(

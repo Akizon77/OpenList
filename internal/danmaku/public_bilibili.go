@@ -821,87 +821,126 @@ func (c *BilibiliPublicClient) searchPGC(ctx context.Context, query string) ([]A
 		itemType string
 	}
 
+	searchTypes := []string{"media_bangumi", "media_ft"}
+	typeHits := make([][]pgcHit, len(searchTypes))
+	typeErrs := make([]error, len(searchTypes))
+
+	var searchWG sync.WaitGroup
+	for i, searchType := range searchTypes {
+		searchWG.Add(1)
+		go func(idx int, st string) {
+			defer searchWG.Done()
+			params := url.Values{}
+			params.Set("search_type", st)
+			params.Set("keyword", query)
+			endpoint := c.cfg.APIBaseURL + "/x/web-interface/search/type?" + params.Encode()
+
+			var resp struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+				Data    struct {
+					Result []struct {
+						SeasonID       int64  `json:"season_id"`
+						Title          string `json:"title"`
+						SeasonTypeName string `json:"season_type_name"`
+					} `json:"result"`
+				} `json:"data"`
+			}
+			if err := c.doGetJSON(ctx, endpoint, cookie, &resp); err != nil {
+				typeErrs[idx] = err
+				return
+			}
+			if resp.Code != 0 {
+				typeErrs[idx] = fmt.Errorf("bilibili search api error %d: %s", resp.Code, resp.Message)
+				return
+			}
+			seenLocal := make(map[int64]struct{}, len(resp.Data.Result))
+			list := make([]pgcHit, 0, len(resp.Data.Result))
+			for _, item := range resp.Data.Result {
+				if item.SeasonID <= 0 {
+					continue
+				}
+				if _, exists := seenLocal[item.SeasonID]; exists {
+					continue
+				}
+				seenLocal[item.SeasonID] = struct{}{}
+				cleanTitle := strings.TrimSpace(htmlTagPattern.ReplaceAllString(item.Title, ""))
+				itemType := "tv"
+				if st == "media_ft" {
+					itemType = "movie"
+				}
+				list = append(list, pgcHit{
+					seasonID: item.SeasonID,
+					title:    cleanTitle,
+					typeName: strings.TrimSpace(item.SeasonTypeName),
+					itemType: itemType,
+				})
+				if len(list) >= maxBilibiliMediaMatches {
+					break
+				}
+			}
+			typeHits[idx] = list
+		}(i, searchType)
+	}
+	searchWG.Wait()
+
 	var hits []pgcHit
-	seenSeason := make(map[int64]struct{})
 	var lastErr error
-
-	for _, searchType := range []string{"media_bangumi", "media_ft"} {
-		params := url.Values{}
-		params.Set("search_type", searchType)
-		params.Set("keyword", query)
-		endpoint := c.cfg.APIBaseURL + "/x/web-interface/search/type?" + params.Encode()
-
-		var resp struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-			Data    struct {
-				Result []struct {
-					SeasonID       int64  `json:"season_id"`
-					Title          string `json:"title"`
-					SeasonTypeName string `json:"season_type_name"`
-				} `json:"result"`
-			} `json:"data"`
-		}
-		if err := c.doGetJSON(ctx, endpoint, cookie, &resp); err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, err
-			}
-			continue
-		}
-		if resp.Code != 0 {
-			lastErr = fmt.Errorf("bilibili search api error %d: %s", resp.Code, resp.Message)
-			continue
-		}
-		for _, item := range resp.Data.Result {
-			if item.SeasonID <= 0 {
-				continue
-			}
-			if _, exists := seenSeason[item.SeasonID]; exists {
-				continue
-			}
-			seenSeason[item.SeasonID] = struct{}{}
-			cleanTitle := strings.TrimSpace(htmlTagPattern.ReplaceAllString(item.Title, ""))
-			itemType := "tv"
-			if searchType == "media_ft" {
-				itemType = "movie"
-			}
-			hits = append(hits, pgcHit{
-				seasonID: item.SeasonID,
-				title:    cleanTitle,
-				typeName: strings.TrimSpace(item.SeasonTypeName),
-				itemType: itemType,
-			})
-			if len(hits) >= maxBilibiliMediaMatches {
-				break
-			}
-		}
-		if len(hits) > 0 {
+	for i := range searchTypes {
+		if len(typeHits[i]) > 0 {
+			hits = typeHits[i]
 			break
 		}
+		if typeErrs[i] != nil && lastErr == nil {
+			lastErr = typeErrs[i]
+		}
 	}
-
 	if len(hits) == 0 {
 		return nil, lastErr
 	}
 
-	candidates := make([]AnimeCandidate, 0, len(hits))
-	for _, hit := range hits {
-		episodes, err := c.fetchSeasonEpisodes(ctx, hit.seasonID)
-		if err != nil || len(episodes) == 0 {
-			if err != nil && lastErr == nil {
-				lastErr = err
+	resolved := make([]*AnimeCandidate, len(hits))
+	epErrs := make([]error, len(hits))
+	sem := make(chan struct{}, bilibiliFetchWorkers)
+	var epWG sync.WaitGroup
+	for i, hit := range hits {
+		epWG.Add(1)
+		go func(idx int, h pgcHit) {
+			defer epWG.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				epErrs[idx] = ctx.Err()
+				return
 			}
-			continue
+			episodes, err := c.fetchSeasonEpisodes(ctx, h.seasonID)
+			if err != nil {
+				epErrs[idx] = err
+				return
+			}
+			if len(episodes) == 0 {
+				return
+			}
+			resolved[idx] = &AnimeCandidate{
+				AnimeID:         encodeBilibiliAnimeID(h.seasonID),
+				AnimeTitle:      h.title,
+				Type:            normalizeBilibiliAnimeType(h.itemType, h.typeName),
+				TypeDescription: fallbackString(h.typeName, "Bilibili"),
+				Episodes:        episodes,
+				Aliases:         mergeCandidateAliases(h.title, nil),
+			}
+		}(i, hit)
+	}
+	epWG.Wait()
+
+	candidates := make([]AnimeCandidate, 0, len(hits))
+	for i, cand := range resolved {
+		if cand != nil {
+			candidates = append(candidates, *cand)
+		} else if epErrs[i] != nil && lastErr == nil {
+			lastErr = epErrs[i]
 		}
-		candidates = append(candidates, AnimeCandidate{
-			AnimeID:         encodeBilibiliAnimeID(hit.seasonID),
-			AnimeTitle:      hit.title,
-			Type:            normalizeBilibiliAnimeType(hit.itemType, hit.typeName),
-			TypeDescription: fallbackString(hit.typeName, "Bilibili"),
-			Episodes:        episodes,
-			Aliases:         mergeCandidateAliases(hit.title, nil),
-		})
 	}
 	if len(candidates) == 0 {
 		return nil, lastErr
