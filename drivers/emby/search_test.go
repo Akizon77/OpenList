@@ -156,6 +156,7 @@ func TestSearchEmbyPathsMatchListings(t *testing.T) {
 	ep4.ID = "41"
 	ep4.Name = "The Mage.strm"
 	ep4.IndexNumber = intPointer(4)
+	ep4.MediaSources = []embyMediaSource{{Path: "https://media.example/episode.mkv?stream=1", Size: 2 << 30}}
 
 	var ancestorCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -231,8 +232,8 @@ func TestSearchEmbyPathsMatchListings(t *testing.T) {
 		t.Fatalf("root Search() error = %v", err)
 	}
 	want := []model.SearchNode{
-		{Parent: seasonPath, Name: "Frieren The Journey - [S01E03] (ID40).mkv", Size: 12},
-		{Parent: seasonPath, Name: "Frieren The Mage - [S01E04] (ID41).mkv", Size: 12},
+		{Parent: seasonPath, Name: "Frieren The Journey - [S01E03] (ID40).mkv", Size: 0},
+		{Parent: seasonPath, Name: "Frieren The Mage - [S01E04] (ID41).mkv", Size: 2 << 30},
 		{Parent: seriesPath, Name: "Season 1 (ID30)", IsDir: true},
 	}
 	if total != 3 || !slices.Equal(nodes, want) {

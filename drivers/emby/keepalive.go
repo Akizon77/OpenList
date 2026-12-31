@@ -14,16 +14,15 @@ import (
 )
 
 const (
-	keepaliveHistoryPageSize        = 100
-	keepaliveHistoryMaxPages        = 10
-	keepaliveSampleSize             = 60
-	keepaliveMaxSamplePages         = 4
-	keepaliveMaxProbes              = 16
-	keepaliveMaxAncestorHops        = 32
-	keepaliveMinPlausibleVideoBytes = 64 * 1024
-	keepaliveHistoryFields          = "Type,MediaType,UserData,RunTimeTicks"
-	keepalivePickFields             = "Type,MediaType,Size,MediaSources,RunTimeTicks,UserData,Path,SeriesName,IndexNumber,ParentIndexNumber"
-	keepaliveVerifyFields           = "Type,MediaType,UserData,MediaSources,RunTimeTicks"
+	keepaliveHistoryPageSize = 100
+	keepaliveHistoryMaxPages = 10
+	keepaliveSampleSize      = 60
+	keepaliveMaxSamplePages  = 4
+	keepaliveMaxProbes       = 16
+	keepaliveMaxAncestorHops = 32
+	keepaliveHistoryFields   = "Type,MediaType,UserData,RunTimeTicks"
+	keepalivePickFields      = "Type,MediaType,Size,MediaSources,RunTimeTicks,UserData,Path,SeriesName,IndexNumber,ParentIndexNumber"
+	keepaliveVerifyFields    = "Type,MediaType,UserData,MediaSources,RunTimeTicks"
 )
 
 var _ ka.Provider = (*Emby)(nil)
@@ -354,31 +353,15 @@ func isKeepaliveCandidate(it embyItem, minTicks, maxTicks, maxBytes int64) bool 
 	return true
 }
 
-func isKeepaliveRemoteOrStrm(item embyItem, source *embyMediaSource) bool {
-	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(item.Path)), ".strm") {
-		return true
-	}
-	if source == nil {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(source.Protocol), "Http") {
-		return true
-	}
-	srcPath := strings.ToLower(strings.TrimSpace(source.Path))
-	return strings.HasSuffix(srcPath, ".strm") ||
-		strings.HasPrefix(srcPath, "http://") ||
-		strings.HasPrefix(srcPath, "https://")
-}
-
 func keepaliveKnownSize(item embyItem, source embyMediaSource) int64 {
-	remoteOrStrm := isKeepaliveRemoteOrStrm(item, &source)
+	remoteOrStrm := isStrmOrRemoteSource(item, &source)
 	if source.Size > 0 {
-		if !remoteOrStrm || source.Size >= keepaliveMinPlausibleVideoBytes {
+		if !remoteOrStrm || source.Size >= embyMinPlausibleStrmBytes {
 			return source.Size
 		}
 		return 0
 	}
-	if len(item.MediaSources) == 1 && !remoteOrStrm && item.Size >= keepaliveMinPlausibleVideoBytes {
+	if len(item.MediaSources) == 1 && !remoteOrStrm && item.Size >= embyMinPlausibleStrmBytes {
 		return item.Size
 	}
 	return 0
@@ -455,7 +438,7 @@ func candidateWeight(it embyItem, preferPlayed bool) float64 {
 			ticks = srcTicks
 			size = srcSize
 		}
-	} else if it.Size >= keepaliveMinPlausibleVideoBytes && !isKeepaliveRemoteOrStrm(it, nil) {
+	} else if it.Size >= embyMinPlausibleStrmBytes && !isStrmOrRemoteSource(it, nil) {
 		size = it.Size
 	}
 	if ticks > 0 {

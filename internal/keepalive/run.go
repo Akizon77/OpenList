@@ -28,9 +28,6 @@ func isNearEOF(position, total int64) bool {
 		return false
 	}
 	tolerance := total / 10
-	if tolerance > 5*ticksPerSecond {
-		tolerance = 5 * ticksPerSecond
-	}
 	if total > ticksPerSecond && tolerance < ticksPerSecond/2 {
 		tolerance = ticksPerSecond / 2
 	}

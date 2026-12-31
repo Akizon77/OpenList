@@ -140,7 +140,7 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 			ID:       id,
 			Name:     displayName,
 			Path:     path.Join(parentPath, displayName),
-			Size:     it.Size,
+			Size:     embyItemSize(it),
 			Modified: modified,
 			IsFolder: it.IsFolder,
 		}

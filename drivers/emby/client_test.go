@@ -198,3 +198,77 @@ func TestSelectMediaSourcePreservesPriority(t *testing.T) {
 		})
 	}
 }
+
+func TestEmbyItemSize(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		item embyItem
+		want int64
+	}{
+		{
+			name: "folder always zero",
+			item: embyItem{IsFolder: true, Size: 4096},
+			want: 0,
+		},
+		{
+			name: "unscanned strm hides text file size",
+			item: embyItem{
+				Name: "手拉手",
+				Path: "/media/ep01.(mkv).strm",
+				Size: 477,
+				MediaSources: []embyMediaSource{{
+					ID: "ms1", Container: "mkv", Protocol: "Http", SupportsDirectStream: true,
+				}},
+			},
+			want: 0,
+		},
+		{
+			name: "scanned strm uses MediaSources size",
+			item: embyItem{
+				Name: "手拉手",
+				Path: "/media/ep01.(mkv).strm",
+				Size: 477,
+				MediaSources: []embyMediaSource{{
+					ID: "ms1", Container: "mkv", Protocol: "Http", Size: 3_500_000_000, SupportsDirectStream: true,
+				}},
+			},
+			want: 3_500_000_000,
+		},
+		{
+			name: "strm with tiny bogus source size still returns zero",
+			item: embyItem{
+				Path:         "/media/ep01.strm",
+				Size:         477,
+				MediaSources: []embyMediaSource{{ID: "ms1", Protocol: "Http", Size: 477}},
+			},
+			want: 0,
+		},
+		{
+			name: "local media prefers direct stream MediaSources size over item size",
+			item: embyItem{
+				Path: "/media/movie.mkv",
+				Size: 100,
+				MediaSources: []embyMediaSource{
+					{ID: "ms1", Size: 200},
+					{ID: "ms2", Size: 300, SupportsDirectStream: true},
+				},
+			},
+			want: 300,
+		},
+		{
+			name: "local media falls back to item size when source size missing",
+			item: embyItem{
+				Path:         "/media/movie.mp4",
+				Size:         40,
+				MediaSources: []embyMediaSource{{ID: "ms1", Container: "mp4"}},
+			},
+			want: 40,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := embyItemSize(tc.item); got != tc.want {
+				t.Fatalf("embyItemSize() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

@@ -968,3 +968,25 @@ func TestKeepalivePlayExternal403DoesNotReturnErrAuth(t *testing.T) {
 		t.Fatalf("external CDN 403 KeepalivePlay() error = %v, want ErrMedia (not ErrAuth)", err)
 	}
 }
+
+func TestIsNearEOFAllowsRoundedMetadataDuration(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pos   int64
+		total int64
+		want  bool
+	}{
+		{"strm 32m40s vs rounded 33m00s", 19603200000, 19800000000, true},
+		{"exact 90 percent threshold", 1782 * ticksPerSecond, 1980 * ticksPerSecond, true},
+		{"below 90 percent rejected", 1750 * ticksPerSecond, 1980 * ticksPerSecond, false},
+		{"truncated 4s of 30s rejected", 4 * ticksPerSecond, 30 * ticksPerSecond, false},
+		{"short 3s clip half-second floor", 25 * (ticksPerSecond / 10), 3 * ticksPerSecond, true},
+		{"zero rejected", 0, 100 * ticksPerSecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isNearEOF(tc.pos, tc.total); got != tc.want {
+				t.Fatalf("isNearEOF(%d, %d) = %v, want %v", tc.pos, tc.total, got, tc.want)
+			}
+		})
+	}
+}

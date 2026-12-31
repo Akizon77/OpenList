@@ -403,10 +403,10 @@ func isNearEOF(currentTicks, totalTicks int64) bool {
 	if currentTicks <= 0 || totalTicks <= 0 {
 		return false
 	}
+	// Align with Emby's default 90% played threshold so .strm items whose
+	// TMDB/NFO RunTimeTicks are rounded to whole minutes are not rejected
+	// after FFmpeg reads cleanly to EOF.
 	tolerance := totalTicks / 10
-	if tolerance > 5*ticksPerSecond {
-		tolerance = 5 * ticksPerSecond
-	}
 	if totalTicks > ticksPerSecond && tolerance < ticksPerSecond/2 {
 		tolerance = ticksPerSecond / 2
 	}

@@ -358,7 +358,7 @@ func embySearchNode(parent, name string, item embyItem) model.SearchNode {
 		Parent: parent,
 		Name:   name,
 		IsDir:  item.IsFolder,
-		Size:   item.Size,
+		Size:   embyItemSize(item),
 	}
 	if node.IsDir {
 		node.Size = 0

@@ -81,6 +81,69 @@ func embyContainerExtension(container string) string {
 	return "." + container
 }
 
+const embyMinPlausibleStrmBytes = 64 * 1024
+
+func hasStrmSuffix(raw string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(raw)), ".strm")
+}
+
+func isStrmOrRemoteSource(item embyItem, source *embyMediaSource) bool {
+	if hasStrmSuffix(item.Path) || hasStrmSuffix(item.Name) {
+		return true
+	}
+	if source == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(source.Protocol), "Http") {
+		return true
+	}
+	srcPath := strings.ToLower(strings.TrimSpace(source.Path))
+	return strings.HasSuffix(srcPath, ".strm") ||
+		strings.HasPrefix(srcPath, "http://") ||
+		strings.HasPrefix(srcPath, "https://")
+}
+
+func primaryMediaSource(mediaSources []embyMediaSource) *embyMediaSource {
+	var fallback *embyMediaSource
+	for i := range mediaSources {
+		source := &mediaSources[i]
+		if source.SupportsDirectStream {
+			return source
+		}
+		if fallback == nil {
+			fallback = source
+		}
+	}
+	return fallback
+}
+
+// embyItemSize returns the display/metadata byte size for an Emby item.
+// It prefers MediaSources[].Size over item.Size and suppresses the tiny
+// .strm text-file length when a remote/STRM source has no real media size.
+func embyItemSize(item embyItem) int64 {
+	if item.IsFolder {
+		return 0
+	}
+	if src := primaryMediaSource(item.MediaSources); src != nil {
+		remoteOrStrm := isStrmOrRemoteSource(item, src)
+		if src.Size > 0 {
+			if !remoteOrStrm || src.Size >= embyMinPlausibleStrmBytes {
+				return src.Size
+			}
+			return 0
+		}
+		if remoteOrStrm {
+			return 0
+		}
+	} else if isStrmOrRemoteSource(item, nil) {
+		return 0
+	}
+	if item.Size > 0 {
+		return item.Size
+	}
+	return 0
+}
+
 func selectMediaSource(mediaSources []embyMediaSource) (string, string) {
 	var fallback *embyMediaSource
 	for i := range mediaSources {
