@@ -128,7 +128,9 @@ var (
 	danmakuServiceMu     sync.Mutex
 	cachedDanmakuKey     danmakuServiceKey
 	cachedDanmakuService *danmaku.Service
+	sharedBangumiData    *danmaku.BangumiDataStore
 	sharedBilibiliPublic *danmaku.BilibiliPublicClient
+	sharedAnimekoPublic  *danmaku.AnimekoPublicClient
 )
 
 func newDanmakuService() (*danmaku.Service, error) {
@@ -153,8 +155,18 @@ func newDanmakuService() (*danmaku.Service, error) {
 	}
 
 	httpClient := internalnet.HttpClient()
+	if sharedBangumiData == nil {
+		sharedBangumiData = danmaku.NewBangumiDataStore(nil, httpClient)
+	}
 	if sharedBilibiliPublic == nil {
-		sharedBilibiliPublic = danmaku.NewBilibiliPublicClient(danmaku.BilibiliPublicConfig{}, httpClient)
+		sharedBilibiliPublic = danmaku.NewBilibiliPublicClient(danmaku.BilibiliPublicConfig{
+			BangumiData: sharedBangumiData,
+		}, httpClient)
+	}
+	if sharedAnimekoPublic == nil {
+		sharedAnimekoPublic = danmaku.NewAnimekoPublicClient(danmaku.AnimekoPublicConfig{
+			BangumiData: sharedBangumiData,
+		}, httpClient)
 	}
 
 	var dandanClient *danmaku.Client
@@ -172,6 +184,7 @@ func newDanmakuService() (*danmaku.Service, error) {
 
 	service := danmaku.NewServiceWithConfig(danmaku.ServiceConfig{
 		PublicProvider:   sharedBilibiliPublic,
+		AnimekoProvider:  sharedAnimekoPublic,
 		DandanplayClient: dandanClient,
 		PublicFirst:      publicFirst,
 	})

@@ -51,6 +51,7 @@ type EpisodeProvider interface {
 // ServiceConfig configures a multi-source danmaku Service with caching and provider priority.
 type ServiceConfig struct {
 	PublicProvider   EpisodeProvider
+	AnimekoProvider  EpisodeProvider
 	DandanplayClient *Client
 	PublicFirst      bool
 	SearchCacheTTL   time.Duration
@@ -60,6 +61,7 @@ type ServiceConfig struct {
 type Service struct {
 	client           *Client
 	publicProvider   EpisodeProvider
+	animekoProvider  EpisodeProvider
 	publicFirst      bool
 	searchCacheTTL   time.Duration
 	commentsCacheTTL time.Duration
@@ -87,6 +89,7 @@ func NewServiceWithConfig(cfg ServiceConfig) *Service {
 	return &Service{
 		client:           cfg.DandanplayClient,
 		publicProvider:   cfg.PublicProvider,
+		animekoProvider:  cfg.AnimekoProvider,
 		publicFirst:      cfg.PublicFirst,
 		searchCacheTTL:   searchTTL,
 		commentsCacheTTL: commentsTTL,
@@ -96,7 +99,7 @@ func NewServiceWithConfig(cfg ServiceConfig) *Service {
 }
 
 func (s *Service) Comments(ctx context.Context, episodeID int64) (*CommentsResult, error) {
-	if s == nil || (s.client == nil && s.publicProvider == nil) {
+	if s == nil || (s.client == nil && s.publicProvider == nil && s.animekoProvider == nil) {
 		return nil, fmt.Errorf("danmaku service is not configured")
 	}
 	if episodeID <= 0 {
@@ -105,13 +108,20 @@ func (s *Service) Comments(ctx context.Context, episodeID int64) (*CommentsResul
 
 	var provider EpisodeProvider
 	var providerKey string
-	if IsBilibiliEpisodeID(episodeID) {
+	switch {
+	case IsAnimekoEpisodeID(episodeID):
+		if s.animekoProvider == nil {
+			return nil, fmt.Errorf("public animeko danmaku provider is not configured")
+		}
+		provider = s.animekoProvider
+		providerKey = "animeko"
+	case IsBilibiliEpisodeID(episodeID):
 		if s.publicProvider == nil {
 			return nil, fmt.Errorf("public bilibili danmaku provider is not configured")
 		}
 		provider = s.publicProvider
 		providerKey = "bilibili"
-	} else {
+	default:
 		if s.client == nil {
 			return nil, fmt.Errorf("danmaku api url is not configured")
 		}
@@ -145,6 +155,9 @@ func (s *Service) orderedProviders() []namedProvider {
 	addPublic := func() {
 		if s.publicProvider != nil {
 			providers = append(providers, namedProvider{name: "public", provider: s.publicProvider})
+		}
+		if s.animekoProvider != nil {
+			providers = append(providers, namedProvider{name: "animeko", provider: s.animekoProvider})
 		}
 	}
 	addDandan := func() {

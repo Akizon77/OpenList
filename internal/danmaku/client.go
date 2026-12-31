@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -319,8 +318,7 @@ func (c *Client) getJSONFromEndpoint(ctx context.Context, ep *upstreamEndpoint, 
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "OpenList")
+	applyBrowserHeaders(req, browserHeaderOptions{Accept: browserAcceptJSON})
 	c.signRequest(req, endpoint)
 
 	resp, err := c.client.Do(req)
@@ -418,7 +416,9 @@ func endpointURLFor(baseURL, endpoint string, params url.Values) (string, error)
 	if err != nil {
 		return "", err
 	}
-	base.Path = path.Join(base.Path, endpoint)
+	basePath := strings.TrimRight(base.Path, "/")
+	epPath := "/" + strings.TrimLeft(strings.TrimSpace(endpoint), "/")
+	base.Path = basePath + epPath
 	base.RawPath = ""
 	base.RawQuery = params.Encode()
 	return base.String(), nil

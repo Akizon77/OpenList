@@ -30,7 +30,6 @@ const (
 
 	defaultBilibiliAPIBaseURL     = "https://api.bilibili.com"
 	defaultBilibiliCommentBaseURL = "https://comment.bilibili.com"
-	bilibiliUserAgent             = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 	bangumiIndexTTL         = 12 * time.Hour
 	bilibiliMetaTTL         = 6 * time.Hour
@@ -49,8 +48,120 @@ var (
 	pureDigitsPattern      = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
 )
 
+// BangumiDataStore downloads, parses, and caches the public bangumi-data JSON index
+// so multiple providers (Bilibili and Animeko) share a single in-memory index.
+type BangumiDataStore struct {
+	urls       []string
+	httpClient *http.Client
+	indexCache *ttlCache[*bangumiIndex]
+}
+
+// NewBangumiDataStore constructs a shared bangumi-data index store.
+func NewBangumiDataStore(urls []string, httpClient *http.Client) *BangumiDataStore {
+	return &BangumiDataStore{
+		urls:       normalizeURLList(urls, defaultBangumiDataURLs, false),
+		httpClient: cloneHTTPClient(httpClient),
+		indexCache: newTTLCache[*bangumiIndex](4),
+	}
+}
+
+func normalizeURLList(urls, defaults []string, trimTrailingSlash bool) []string {
+	source := urls
+	if len(source) == 0 {
+		source = defaults
+	}
+	out := make([]string, 0, len(source))
+	seen := make(map[string]struct{}, len(source))
+	for _, raw := range source {
+		u := strings.TrimSpace(raw)
+		if trimTrailingSlash {
+			u = strings.TrimRight(u, "/")
+		}
+		if u == "" {
+			continue
+		}
+		if _, exists := seen[u]; exists {
+			continue
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	if len(out) == 0 {
+		return append([]string(nil), defaults...)
+	}
+	return out
+}
+
+// Load returns the cached bangumi-data index, downloading it from CDN on cache miss.
+func (s *BangumiDataStore) Load(ctx context.Context) (*bangumiIndex, error) {
+	return s.indexCache.GetOrLoad(
+		ctx,
+		"bangumi-data",
+		bangumiIndexTTL,
+		func(idx *bangumiIndex) bool { return idx != nil && len(idx.entries) > 0 },
+		func(loadCtx context.Context) (*bangumiIndex, error) {
+			var lastErr error
+			for _, dataURL := range s.urls {
+				body, err := s.fetchBytes(loadCtx, dataURL)
+				if err != nil {
+					lastErr = err
+					if loadCtx.Err() != nil {
+						return nil, err
+					}
+					continue
+				}
+				var doc bangumiDataDocument
+				if err := json.Unmarshal(body, &doc); err != nil {
+					lastErr = fmt.Errorf("decode bangumi-data: %w", err)
+					continue
+				}
+				idx := buildBangumiIndex(doc.Items)
+				if len(idx.entries) == 0 {
+					lastErr = fmt.Errorf("bangumi-data contained no usable entries")
+					continue
+				}
+				return idx, nil
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("bangumi-data unavailable")
+		},
+	)
+}
+
+func (s *BangumiDataStore) fetchBytes(ctx context.Context, endpoint string) ([]byte, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	applyBrowserHeaders(req, browserHeaderOptions{Accept: browserAcceptJSON})
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("bangumi-data request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read bangumi-data response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("bangumi-data endpoint returned status %d: %s", resp.StatusCode, responseSnippet(body))
+	}
+	if len(body) > maxResponseBytes {
+		return nil, fmt.Errorf("bangumi-data response is too large")
+	}
+	return body, nil
+}
+
 // BilibiliPublicConfig configures the public Bilibili + bangumi-data danmaku provider.
 type BilibiliPublicConfig struct {
+	BangumiData      *BangumiDataStore
 	BangumiDataURLs  []string
 	APIBaseURL       string
 	CommentBaseURL   string
@@ -62,7 +173,7 @@ type BilibiliPublicConfig struct {
 type BilibiliPublicClient struct {
 	cfg         BilibiliPublicConfig
 	httpClient  *http.Client
-	indexCache  *ttlCache[*bangumiIndex]
+	bangumiData *BangumiDataStore
 	mediaCache  *ttlCache[biliMediaInfo]
 	seasonCache *ttlCache[[]EpisodeCandidate]
 	buvidCache  *ttlCache[string]
@@ -70,8 +181,10 @@ type BilibiliPublicClient struct {
 
 // NewBilibiliPublicClient constructs a BilibiliPublicClient with sensible defaults.
 func NewBilibiliPublicClient(cfg BilibiliPublicConfig, httpClient *http.Client) *BilibiliPublicClient {
-	if len(cfg.BangumiDataURLs) == 0 {
-		cfg.BangumiDataURLs = append([]string(nil), defaultBangumiDataURLs...)
+	client := cloneHTTPClient(httpClient)
+	store := cfg.BangumiData
+	if store == nil {
+		store = NewBangumiDataStore(cfg.BangumiDataURLs, client)
 	}
 	cfg.APIBaseURL = strings.TrimRight(strings.TrimSpace(cfg.APIBaseURL), "/")
 	if cfg.APIBaseURL == "" {
@@ -83,8 +196,8 @@ func NewBilibiliPublicClient(cfg BilibiliPublicConfig, httpClient *http.Client) 
 	}
 	return &BilibiliPublicClient{
 		cfg:         cfg,
-		httpClient:  cloneHTTPClient(httpClient),
-		indexCache:  newTTLCache[*bangumiIndex](4),
+		httpClient:  client,
+		bangumiData: store,
 		mediaCache:  newTTLCache[biliMediaInfo](512),
 		seasonCache: newTTLCache[[]EpisodeCandidate](512),
 		buvidCache:  newTTLCache[string](4),
@@ -93,7 +206,7 @@ func NewBilibiliPublicClient(cfg BilibiliPublicConfig, httpClient *http.Client) 
 
 // IsBilibiliEpisodeID reports whether episodeID belongs to the Bilibili public provider namespace.
 func IsBilibiliEpisodeID(episodeID int64) bool {
-	return episodeID > bilibiliEpisodeIDBase
+	return episodeID > bilibiliEpisodeIDBase && episodeID < animekoEpisodeIDBase
 }
 
 func encodeBilibiliEpisodeID(cid int64) (int64, bool) {
@@ -104,7 +217,7 @@ func encodeBilibiliEpisodeID(cid int64) (int64, bool) {
 }
 
 func decodeBilibiliEpisodeID(episodeID int64) (int64, bool) {
-	if episodeID <= bilibiliEpisodeIDBase {
+	if !IsBilibiliEpisodeID(episodeID) {
 		return 0, false
 	}
 	return episodeID - bilibiliEpisodeIDBase, true
@@ -135,6 +248,7 @@ type bangumiDataSite struct {
 
 type bangumiEntry struct {
 	mediaID       int64
+	bangumiID     int64
 	isMainland    bool
 	displayTitle  string
 	itemType      string
@@ -162,11 +276,11 @@ func (c *BilibiliPublicClient) SearchEpisodes(ctx context.Context, query string)
 	}
 
 	var firstErr error
-	index, err := c.loadBangumiIndex(ctx)
+	index, err := c.bangumiData.Load(ctx)
 	if err != nil {
 		firstErr = err
 	} else if index != nil {
-		matched := index.search(query, maxBilibiliMediaMatches)
+		matched := index.searchBilibili(query, maxBilibiliMediaMatches)
 		if len(matched) > 0 {
 			candidates, resolveErr := c.resolveBangumiEntries(ctx, matched)
 			if len(candidates) > 0 {
@@ -205,7 +319,7 @@ func (c *BilibiliPublicClient) Comments(ctx context.Context, episodeID int64) (C
 
 	var lastErr error
 	for _, endpoint := range urls {
-		raw, contentEncoding, err := c.doGetBytes(ctx, endpoint, "")
+		raw, contentEncoding, err := c.doGetBytes(ctx, endpoint, browserAcceptXML, "")
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
@@ -231,52 +345,16 @@ func (c *BilibiliPublicClient) Comments(ctx context.Context, episodeID int64) (C
 	return CommentsResult{}, fmt.Errorf("failed to fetch bilibili danmaku for cid %d", cid)
 }
 
-func (c *BilibiliPublicClient) loadBangumiIndex(ctx context.Context) (*bangumiIndex, error) {
-	return c.indexCache.GetOrLoad(
-		ctx,
-		"bangumi-data",
-		bangumiIndexTTL,
-		func(idx *bangumiIndex) bool { return idx != nil && len(idx.entries) > 0 },
-		func(loadCtx context.Context) (*bangumiIndex, error) {
-			var lastErr error
-			for _, dataURL := range c.cfg.BangumiDataURLs {
-				body, _, err := c.doGetBytes(loadCtx, dataURL, "")
-				if err != nil {
-					lastErr = err
-					if loadCtx.Err() != nil {
-						return nil, err
-					}
-					continue
-				}
-				var doc bangumiDataDocument
-				if err := json.Unmarshal(body, &doc); err != nil {
-					lastErr = fmt.Errorf("decode bangumi-data: %w", err)
-					continue
-				}
-				idx := buildBangumiIndex(doc.Items)
-				if len(idx.entries) == 0 {
-					lastErr = fmt.Errorf("bangumi-data contained no bilibili entries")
-					continue
-				}
-				return idx, nil
-			}
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, fmt.Errorf("bangumi-data unavailable")
-		},
-	)
-}
-
 func buildBangumiIndex(items []bangumiDataItem) *bangumiIndex {
 	idx := &bangumiIndex{
-		entries:  make([]bangumiEntry, 0, len(items)/2),
+		entries:  make([]bangumiEntry, 0, len(items)),
 		exactMap: make(map[string][]int, len(items)),
 	}
 
 	for _, item := range items {
 		mediaID, isMainland := extractBilibiliSiteID(item.Sites)
-		if mediaID <= 0 {
+		bangumiID := extractBangumiSiteID(item.Sites)
+		if mediaID <= 0 && bangumiID <= 0 {
 			continue
 		}
 		aliases := collectBangumiTitles(item)
@@ -307,6 +385,7 @@ func buildBangumiIndex(items []bangumiDataItem) *bangumiIndex {
 
 		idx.entries = append(idx.entries, bangumiEntry{
 			mediaID:       mediaID,
+			bangumiID:     bangumiID,
 			isMainland:    isMainland,
 			displayTitle:  aliases[0],
 			itemType:      item.Type,
@@ -347,6 +426,17 @@ func extractBilibiliSiteID(sites []bangumiDataSite) (int64, bool) {
 	return 0, false
 }
 
+func extractBangumiSiteID(sites []bangumiDataSite) int64 {
+	for _, s := range sites {
+		if s.Site == "bangumi" {
+			if id, err := strconv.ParseInt(strings.TrimSpace(s.ID), 10, 64); err == nil && id > 0 {
+				return id
+			}
+		}
+	}
+	return 0
+}
+
 func collectBangumiTitles(item bangumiDataItem) []string {
 	var raw []string
 	raw = append(raw, item.TitleTranslate["zh-Hans"]...)
@@ -374,6 +464,18 @@ func collectBangumiTitles(item bangumiDataItem) []string {
 }
 
 func (idx *bangumiIndex) search(query string, limit int) []bangumiEntry {
+	return idx.searchBilibili(query, limit)
+}
+
+func (idx *bangumiIndex) searchBilibili(query string, limit int) []bangumiEntry {
+	return idx.searchFiltered(query, limit, true, func(e bangumiEntry) int64 { return e.mediaID })
+}
+
+func (idx *bangumiIndex) searchBangumi(query string, limit int) []bangumiEntry {
+	return idx.searchFiltered(query, limit, false, func(e bangumiEntry) int64 { return e.bangumiID })
+}
+
+func (idx *bangumiIndex) searchFiltered(query string, limit int, preferMainland bool, keyFn func(bangumiEntry) int64) []bangumiEntry {
 	qNorm := normalizeMatchTitle(query)
 	qStripped := normalizeMatchTitle(stripSeasonSuffix(query))
 	qCompact := strings.ReplaceAll(qStripped, " ", "")
@@ -387,6 +489,9 @@ func (idx *bangumiIndex) search(query string, limit int) []bangumiEntry {
 	}
 	scores := make(map[int]int)
 	setMax := func(entryIdx, score int) {
+		if keyFn(idx.entries[entryIdx]) <= 0 {
+			return
+		}
 		if score > scores[entryIdx] {
 			scores[entryIdx] = score
 		}
@@ -404,7 +509,7 @@ func (idx *bangumiIndex) search(query string, limit int) []bangumiEntry {
 	qRunes := utf8.RuneCountInString(qCompact)
 	if qRunes >= 2 {
 		for entryIdx, entry := range idx.entries {
-			if scores[entryIdx] >= 100 {
+			if keyFn(entry) <= 0 || scores[entryIdx] >= 100 {
 				continue
 			}
 			for _, alias := range entry.aliases {
@@ -437,7 +542,7 @@ func (idx *bangumiIndex) search(query string, limit int) []bangumiEntry {
 		}
 		ei := idx.entries[ranked[i].entryIdx]
 		ej := idx.entries[ranked[j].entryIdx]
-		if ei.isMainland != ej.isMainland {
+		if preferMainland && ei.isMainland != ej.isMainland {
 			return ei.isMainland
 		}
 		li := utf8.RuneCountInString(ei.displayTitle)
@@ -449,13 +554,17 @@ func (idx *bangumiIndex) search(query string, limit int) []bangumiEntry {
 	})
 
 	result := make([]bangumiEntry, 0, limit)
-	seenMedia := make(map[int64]struct{}, limit)
+	seenKeys := make(map[int64]struct{}, limit)
 	for _, item := range ranked {
 		entry := idx.entries[item.entryIdx]
-		if _, exists := seenMedia[entry.mediaID]; exists {
+		k := keyFn(entry)
+		if k <= 0 {
 			continue
 		}
-		seenMedia[entry.mediaID] = struct{}{}
+		if _, exists := seenKeys[k]; exists {
+			continue
+		}
+		seenKeys[k] = struct{}{}
 		result = append(result, entry)
 		if len(result) >= limit {
 			break
@@ -826,7 +935,7 @@ func (c *BilibiliPublicClient) fetchGuestBuvid(ctx context.Context) (string, err
 }
 
 func (c *BilibiliPublicClient) doGetJSON(ctx context.Context, endpoint, cookie string, out any) error {
-	body, _, err := c.doGetBytes(ctx, endpoint, cookie)
+	body, _, err := c.doGetBytes(ctx, endpoint, browserAcceptJSON, cookie)
 	if err != nil {
 		return err
 	}
@@ -836,7 +945,7 @@ func (c *BilibiliPublicClient) doGetJSON(ctx context.Context, endpoint, cookie s
 	return nil
 }
 
-func (c *BilibiliPublicClient) doGetBytes(ctx context.Context, endpoint, cookie string) ([]byte, string, error) {
+func (c *BilibiliPublicClient) doGetBytes(ctx context.Context, endpoint, accept, cookie string) ([]byte, string, error) {
 	requestCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
 
@@ -844,12 +953,13 @@ func (c *BilibiliPublicClient) doGetBytes(ctx context.Context, endpoint, cookie 
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("User-Agent", bilibiliUserAgent)
-	req.Header.Set("Referer", "https://www.bilibili.com/")
-	req.Header.Set("Origin", "https://www.bilibili.com")
-	if cookie != "" {
-		req.Header.Set("Cookie", cookie)
-	}
+	applyBrowserHeaders(req, browserHeaderOptions{
+		Accept:    accept,
+		Referer:   "https://www.bilibili.com/",
+		Origin:    "https://www.bilibili.com",
+		FetchSite: "same-site",
+		Cookie:    cookie,
+	})
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
