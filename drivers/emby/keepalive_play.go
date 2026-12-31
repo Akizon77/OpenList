@@ -612,7 +612,7 @@ func (r *keepaliveRelay) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests,
 		http.StatusNotFound, http.StatusGone, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
 		_, _ = io.CopyN(io.Discard, resp.Body, keepaliveMaxErrorBytes)
-		r.recordError(classifyHTTPStatus(resp.StatusCode, resp.Header.Get("Retry-After"), "keepalive stream", redactURL(r.upstreamURL)))
+		r.recordError(r.driver.classifyStreamHTTPStatus(resp, "keepalive stream", redactURL(r.upstreamURL), r.HasRead()))
 		w.WriteHeader(resp.StatusCode)
 		return
 	case http.StatusRequestedRangeNotSatisfiable:

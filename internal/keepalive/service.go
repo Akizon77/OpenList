@@ -201,7 +201,7 @@ func (s *Service) Attach(id uint, path, root string, c Config, p Provider, initF
 	} else if st.Status == "paused" && (changed || st.Reason == "Emby 挂载初始化失败，请检查登录信息") {
 		st.Status = "pending"
 		st.Next = now
-	} else if st.Status == "playing" || st.Status == "checking" {
+	} else if st.Status == "playing" || st.Status == "checking" || st.Status == "picking" {
 		st.Status = "retry"
 		st.Next = now
 	}

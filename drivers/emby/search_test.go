@@ -403,3 +403,120 @@ func TestSearchEmbyTotalRecordCount(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchEmbyFlattenedCollectionAndNestedSeries(t *testing.T) {
+	view := embyItem{ID: "297035", Name: "剧集", Type: "CollectionFolder", IsFolder: true}
+	// Internal physical library roots flattened by Emby when listing CollectionFolder 297035.
+	physRoot1 := embyItem{ID: "297039", Name: "剧集", Type: "Folder", IsFolder: true}
+	physRoot2 := embyItem{ID: "297036", Name: "国产剧", Type: "Folder", IsFolder: true}
+
+	// Nested series: 剧集(297035) -> 日韩剧集(420891) -> Q(436782) -> 请回答1988(431721) -> 第 1 季(431722) -> 手拉手(431723)
+	region := embyItem{ID: "420891", ParentID: "297039", Name: "日韩剧集", Type: "Folder", IsFolder: true}
+	letterQ := embyItem{ID: "436782", ParentID: "420891", Name: "Q", Type: "Folder", IsFolder: true}
+	nestedSeries := embyItem{ID: "431721", ParentID: "297035", Name: "请回答1988", Type: "Series", IsFolder: true}
+	season := embyItem{ID: "431722", ParentID: "431721", Name: "第 1 季", Type: "Season", IsFolder: true}
+	episode := embyItem{
+		ID:           "431723",
+		ParentID:     "431722",
+		Name:         "手拉手",
+		Type:         "Episode",
+		SeriesName:   "请回答1988",
+		ParentIndex:  intPointer(1),
+		IndexNumber:  intPointer(1),
+		MediaSources: []embyMediaSource{{Container: "mp4"}},
+	}
+	// Direct child series under CollectionFolder 297035 (physRoot2 is flattened).
+	directSeries := embyItem{ID: "586479", ParentID: "297035", Name: "A计划", Type: "Series", IsFolder: true}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/Users/test-user/Views":
+			_ = json.NewEncoder(w).Encode(listResp{Items: []embyItem{view}, TotalRecordCount: intPointer(1)})
+		case "/Users/test-user/Items":
+			if q.Has("SearchTerm") {
+				switch q.Get("SearchTerm") {
+				case "请回答":
+					// Episode comes BEFORE series to test recursive series ancestor recovery!
+					items := []embyItem{episode, nestedSeries, directSeries, physRoot1}
+					_ = json.NewEncoder(w).Encode(listResp{Items: items, TotalRecordCount: intPointer(len(items))})
+				default:
+					items := []embyItem{nestedSeries}
+					_ = json.NewEncoder(w).Encode(listResp{Items: items, TotalRecordCount: intPointer(len(items))})
+				}
+				return
+			}
+			children := map[string][]embyItem{
+				"297035": {region, directSeries}, // physRoot1 & physRoot2 are flattened!
+				"420891": {letterQ},
+				"436782": {nestedSeries},
+				"431721": {season},
+				"431722": {episode},
+			}[q.Get("ParentId")]
+			_ = json.NewEncoder(w).Encode(listResp{Items: children, TotalRecordCount: intPointer(len(children))})
+		case "/Items/431723/Ancestors":
+			// Emby omits physical folders above Series on Episode /Ancestors!
+			_ = json.NewEncoder(w).Encode([]embyItem{season, nestedSeries, view})
+		case "/Items/431721/Ancestors":
+			_ = json.NewEncoder(w).Encode([]embyItem{letterQ, region, physRoot1, view})
+		case "/Items/586479/Ancestors":
+			_ = json.NewEncoder(w).Encode([]embyItem{physRoot2, view})
+		case "/Items/297039/Ancestors":
+			_ = json.NewEncoder(w).Encode([]embyItem{view})
+		default:
+			t.Errorf("unexpected endpoint %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	d := newTestEmby(server)
+	d.Status = op.WORK
+	d.MountPath = "/emby-flattened-test"
+	d.CacheExpiration = 30
+	t.Cleanup(func() { op.Cache.DeleteDirectoryTree(d, "/") })
+
+	ctx := context.WithValue(context.Background(), conf.SkipHookKey, struct{}{})
+
+	// 1. Root search: nested episode, nested series (with virtual ParentId=297035),
+	//    direct series, and un-browsable physical root (must be skipped).
+	nodes, _, err := d.Search(ctx, driver.DriverSearchArgs{
+		Parent:   "/",
+		Keywords: "请回答",
+		Page:     1,
+		PerPage:  10,
+	})
+	if err != nil {
+		t.Fatalf("root Search() error = %v", err)
+	}
+	wantNestedParent := "/剧集 (ID297035)/日韩剧集 (ID420891)/Q (ID436782)"
+	wantSeasonPath := wantNestedParent + "/请回答1988 (ID431721)/第 1 季 (ID431722)"
+	want := []model.SearchNode{
+		{Parent: wantSeasonPath, Name: "请回答1988 手拉手 - [S01E01] (ID431723).mp4"},
+		{Parent: wantNestedParent, Name: "请回答1988 (ID431721)", IsDir: true},
+		{Parent: "/剧集 (ID297035)", Name: "A计划 (ID586479)", IsDir: true},
+	}
+	if !slices.Equal(nodes, want) {
+		t.Fatalf("root Search() nodes = %#v, want %#v", nodes, want)
+	}
+	for _, node := range nodes {
+		full := path.Join(node.Parent, node.Name)
+		if _, err := op.Get(ctx, d, full); err != nil {
+			t.Fatalf("op.Get(%q) failed: %v", full, err)
+		}
+	}
+
+	// 2. Searching directly inside top-level View /剧集 (ID297035) must also resolve nested series.
+	nodes2, _, err := d.Search(ctx, driver.DriverSearchArgs{
+		Parent:   "/剧集 (ID297035)",
+		Keywords: "1988",
+		Page:     1,
+		PerPage:  10,
+	})
+	if err != nil {
+		t.Fatalf("view Search() error = %v", err)
+	}
+	if !slices.Equal(nodes2, []model.SearchNode{{Parent: wantNestedParent, Name: "请回答1988 (ID431721)", IsDir: true}}) {
+		t.Fatalf("view Search() nodes = %#v", nodes2)
+	}
+}

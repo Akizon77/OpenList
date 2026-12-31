@@ -5,11 +5,37 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"regexp"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 )
+
+const ticksPerSecond = int64(10_000_000)
+
+var keepaliveLogSecret = regexp.MustCompile(`(?i)(api_key|x-emby-token|x-mediabrowser-token)=[^&[:space:]"')]*`)
+
+func sanitizeLogError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return keepaliveLogSecret.ReplaceAllString(err.Error(), "$1=[redacted]")
+}
+
+func isNearEOF(position, total int64) bool {
+	if position <= 0 || total <= 0 {
+		return false
+	}
+	tolerance := total / 10
+	if tolerance > 5*ticksPerSecond {
+		tolerance = 5 * ticksPerSecond
+	}
+	if total > ticksPerSecond && tolerance < ticksPerSecond/2 {
+		tolerance = ticksPerSecond / 2
+	}
+	return position >= total-tolerance
+}
 
 func (st *State) clearVideo() {
 	st.Video = Video{}
@@ -154,6 +180,11 @@ func (s *Service) attempt(ctx context.Context, m *mount, st *State, mode string,
 		}
 	}
 	if st.Video.ID == "" {
+		st.Status = "picking"
+		st.Reason = ""
+		if err := s.checkpoint(m, *st); err != nil {
+			return "", err
+		}
 		pick, stop := context.WithTimeout(ctx, 2*time.Minute)
 		v, err := p.KeepalivePick(pick, cfg, st.Recent)
 		stop()
@@ -179,6 +210,10 @@ func (s *Service) attempt(ctx context.Context, m *mount, st *State, mode string,
 		st.Bytes = bytes
 		entry.Bytes = bytes
 		entry.Played = st.Position - offset
+		s.mu.Lock()
+		m.state.Position = st.Position
+		m.state.Bytes = st.Bytes
+		s.mu.Unlock()
 		if time.Since(lastSave) >= 10*time.Second {
 			if err := s.checkpoint(m, *st); err != nil {
 				log.Error("keepalive progress: ", err)
@@ -189,7 +224,7 @@ func (s *Service) attempt(ctx context.Context, m *mount, st *State, mode string,
 	})
 	if err != nil {
 		// If the final stop response was lost, verify history before any replay.
-		if st.Position >= st.Video.Ticks && st.Video.Ticks > 0 && !errors.Is(err, ErrMedia) {
+		if isNearEOF(st.Position, st.Video.Ticks) && !errors.Is(err, ErrMedia) {
 			st.VerifySince = time.Now().UTC()
 		}
 		return "", err
@@ -219,6 +254,7 @@ func verify(ctx context.Context, p Provider, st *State) (string, error) {
 
 func (s *Service) failure(m *mount, st *State, err error, now time.Time) {
 	cfg := m.cfg
+	videoName, videoID := st.Video.Name, st.Video.ID
 	st.Failures++
 	today := now.Local().Format(time.DateOnly)
 	if st.Day != today {
@@ -268,6 +304,8 @@ func (s *Service) failure(m *mount, st *State, err error, now time.Time) {
 		st.Status = "paused"
 		st.Next = time.Time{}
 	}
+	log.Warnf("keepalive storage %d (%s) failed (status=%s, failures=%d, item=%q, item_id=%q): %s: %s",
+		m.id, m.path, st.Status, st.Failures, videoName, videoID, st.Reason, sanitizeLogError(err))
 	if event == "" && (st.Failures >= 3 || st.Status == "paused") {
 		event = "failed"
 	}

@@ -39,7 +39,7 @@ func (d *Emby) Search(ctx context.Context, args driver.DriverSearchArgs) ([]mode
 		return nil, total, nil
 	}
 
-	parentPaths, views, err := d.initSearchPathCache(ctx, args.Parent, parentID)
+	resolver, err := d.newSearchResolver(ctx, args.Parent, parentID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -52,10 +52,10 @@ func (d *Emby) Search(ctx context.Context, args driver.DriverSearchArgs) ([]mode
 		}
 
 		parent := "/"
-		if view, ok := views[id]; ok {
+		if view, ok := resolver.views[id]; ok {
 			item = view
 		} else {
-			parent, err = d.resolveItemParentPath(ctx, item, id, parentPaths)
+			parent, err = resolver.resolveParent(ctx, item, id)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -69,7 +69,7 @@ func (d *Emby) Search(ctx context.Context, args driver.DriverSearchArgs) ([]mode
 			continue
 		}
 		if item.IsFolder {
-			parentPaths[id] = path.Join(parent, name)
+			resolver.parentPaths[id] = path.Join(parent, name)
 		}
 		nodes = append(nodes, embySearchNode(parent, name, item))
 	}
@@ -129,18 +129,38 @@ func (d *Emby) getSearchPage(ctx context.Context, parentID string, args driver.D
 	return resp.Items, int64(*resp.TotalRecordCount), nil
 }
 
-func (d *Emby) initSearchPathCache(ctx context.Context, parent, parentID string) (map[string]string, map[string]embyItem, error) {
-	parentPaths := make(map[string]string)
-	views := make(map[string]embyItem)
+type embySearchResolver struct {
+	driver       *Emby
+	parentPaths  map[string]string
+	views        map[string]embyItem
+	viewRoots    map[string]bool
+	viewChildren map[string]map[string]struct{}
+	resolving    map[string]bool
+}
+
+func (d *Emby) newSearchResolver(ctx context.Context, parent, parentID string) (*embySearchResolver, error) {
+	r := &embySearchResolver{
+		driver:       d,
+		parentPaths:  make(map[string]string),
+		views:        make(map[string]embyItem),
+		viewRoots:    make(map[string]bool),
+		viewChildren: make(map[string]map[string]struct{}),
+		resolving:    make(map[string]bool),
+	}
 	if parentID != "" {
-		parentPaths[parentID] = parent
-		return parentPaths, views, nil
+		r.parentPaths[parentID] = parent
+		// Searching directly inside a top-level View (e.g. /剧集 (ID297035)) still
+		// encounters CollectionFolder flattening and virtual ParentId responses.
+		if strings.TrimSpace(d.RootFolderID) == "" && parent != "/" && path.Dir(parent) == "/" {
+			r.viewRoots[parentID] = true
+		}
+		return r, nil
 	}
 
 	// Default mounts list Views at the root; preload them to anchor ancestor paths.
 	libraries, err := d.getViews(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	for _, view := range libraries {
 		name := embySearchName(view)
@@ -148,44 +168,144 @@ func (d *Emby) initSearchPathCache(ctx context.Context, parent, parentID string)
 			continue
 		}
 		id := strings.TrimSpace(view.ID)
-		parentPaths[id] = path.Join("/", name)
-		views[id] = view
+		r.parentPaths[id] = path.Join("/", name)
+		r.views[id] = view
+		r.viewRoots[id] = true
 	}
-	return parentPaths, views, nil
+	return r, nil
 }
 
-func (d *Emby) resolveItemParentPath(ctx context.Context, item embyItem, id string, parentPaths map[string]string) (string, error) {
-	if parent, ok := parentPaths[strings.TrimSpace(item.ParentID)]; ok {
-		return parent, nil
+func (r *embySearchResolver) directChildren(ctx context.Context, viewID string) (map[string]struct{}, error) {
+	if ids, ok := r.viewChildren[viewID]; ok {
+		return ids, nil
+	}
+	viewPath := r.parentPaths[viewID]
+	if r.driver.Status == op.WORK && viewPath != "" {
+		getCtx := context.WithValue(ctx, conf.SkipHookKey, struct{}{})
+		if objs, err := op.List(getCtx, r.driver, viewPath, model.ListArgs{}); err == nil {
+			ids := make(map[string]struct{}, len(objs))
+			for _, obj := range objs {
+				if cid := strings.TrimSpace(obj.GetID()); cid != "" {
+					ids[cid] = struct{}{}
+				}
+			}
+			r.viewChildren[viewID] = ids
+			return ids, nil
+		}
+	}
+	items, err := r.driver.getItems(ctx, viewID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if cid := strings.TrimSpace(it.ID); cid != "" {
+			ids[cid] = struct{}{}
+		}
+	}
+	r.viewChildren[viewID] = ids
+	return ids, nil
+}
+
+func (r *embySearchResolver) resolveParent(ctx context.Context, item embyItem, id string) (string, error) {
+	pid := strings.TrimSpace(item.ParentID)
+	if parent, ok := r.parentPaths[pid]; ok {
+		if !r.viewRoots[pid] {
+			return parent, nil
+		}
+		// Emby recursive search frequently returns the top-level CollectionFolder
+		// as ParentId even for deeply nested items; verify direct membership first.
+		directIDs, err := r.directChildren(ctx, pid)
+		if err != nil {
+			return "", err
+		}
+		if _, isDirect := directIDs[id]; isDirect {
+			return parent, nil
+		}
 	}
 
-	_, userID := d.auth()
+	if r.resolving[id] {
+		return "", nil
+	}
+	r.resolving[id] = true
+	defer delete(r.resolving, id)
+
+	_, userID := r.driver.auth()
 	var ancestors []embyItem
 	endpoint := "/Items/" + url.PathEscape(id) + "/Ancestors"
-	if err := d.getJSON(ctx, endpoint, url.Values{"UserId": {userID}}, &ancestors, "search ancestors"); err != nil {
+	if err := r.driver.getJSON(ctx, endpoint, url.Values{"UserId": {userID}}, &ancestors, "search ancestors"); err != nil {
 		return "", err
 	}
 
 	// Ancestors come nearest-first. Find the first known anchor and walk back down,
 	// caching each directory so siblings avoid repeated /Ancestors requests.
 	for i, ancestor := range ancestors {
-		parent, ok := parentPaths[strings.TrimSpace(ancestor.ID)]
+		ancID := strings.TrimSpace(ancestor.ID)
+		parent, ok := r.parentPaths[ancID]
 		if !ok {
 			continue
 		}
-		for j := i - 1; j >= 0; j-- {
-			dir := ancestors[j]
-			dir.IsFolder = true
-			name := embySearchName(dir)
-			if name == "" {
-				return "", nil
-			}
-			parent = path.Join(parent, name)
-			parentPaths[strings.TrimSpace(dir.ID)] = parent
+		isView := r.viewRoots[ancID] || strings.EqualFold(strings.TrimSpace(ancestor.Type), "CollectionFolder")
+		if !isView {
+			return r.appendAncestors(parent, ancestors, i-1), nil
 		}
-		return parent, nil
+
+		directIDs, err := r.directChildren(ctx, ancID)
+		if err != nil {
+			return "", err
+		}
+		if _, isDirect := directIDs[id]; isDirect {
+			return parent, nil
+		}
+
+		// Emby flattens physical library root folders directly below a CollectionFolder
+		// when listing that view; start at the first ancestor actually listed under ancID.
+		for k := i - 1; k >= 0; k-- {
+			if _, isDirect := directIDs[strings.TrimSpace(ancestors[k].ID)]; isDirect {
+				return r.appendAncestors(parent, ancestors, k), nil
+			}
+		}
+
+		// For Episodes/Seasons, Emby's /Ancestors often jumps from Series directly to
+		// CollectionFolder, omitting physical folders above Series. Resolve that top
+		// ancestor's own /Ancestors chain to recover the real browsable prefix.
+		if i > 0 {
+			top := ancestors[i-1]
+			topID := strings.TrimSpace(top.ID)
+			if topID != "" && topID != id {
+				topParent, err := r.resolveParent(ctx, embyItem{ID: topID}, topID)
+				if err != nil {
+					return "", err
+				}
+				if topParent != "" {
+					top.IsFolder = true
+					topName := embySearchName(top)
+					if topName == "" {
+						return "", nil
+					}
+					topPath := path.Join(topParent, topName)
+					r.parentPaths[topID] = topPath
+					return r.appendAncestors(topPath, ancestors, i-2), nil
+				}
+			}
+		}
+		return "", nil
 	}
 	return "", nil
+}
+
+func (r *embySearchResolver) appendAncestors(parent string, ancestors []embyItem, from int) string {
+	for j := from; j >= 0; j-- {
+		dir := ancestors[j]
+		dir.IsFolder = true
+		name := embySearchName(dir)
+		if name == "" {
+			return ""
+		}
+		parent = path.Join(parent, name)
+		r.parentPaths[strings.TrimSpace(dir.ID)] = parent
+	}
+	return parent
 }
 
 func (d *Emby) searchResume(ctx context.Context, args driver.DriverSearchArgs) ([]model.SearchNode, int64, error) {

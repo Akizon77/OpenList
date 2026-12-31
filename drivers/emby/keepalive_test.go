@@ -817,3 +817,154 @@ func TestKeepaliveRedactsRepeatedCredentials(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestKeepalivePickStrmSizeAndExternalHead403(t *testing.T) {
+	const tenMin = 10 * 60 * ticksPerSecond
+	const oversized = int64(1782653897) // ~1.66 GiB
+	const okSize = int64(50 * 1024 * 1024)
+
+	// External presigned CDN: rejects HEAD with 403, serves GET Range 206, and returns 403 on dead links.
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dead.mp4":
+			w.WriteHeader(http.StatusForbidden)
+		case "/big.mp4":
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", oversized))
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte{0})
+		case "/small.mp4":
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", okSize))
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte{0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ext.Close()
+
+	items := map[string]embyItem{
+		"strm-big": {
+			ID: "strm-big", Name: "BigStrm", Type: "Episode", MediaType: "Video",
+			Path: "/media/big.strm", Size: 349, RunTimeTicks: tenMin,
+			MediaSources: []embyMediaSource{{
+				ID: "ms-big", Container: "mp4", Protocol: "Http",
+				SupportsDirectPlay: true, SupportsDirectStream: true,
+			}},
+		},
+		"strm-dead": {
+			ID: "strm-dead", Name: "DeadStrm", Type: "Episode", MediaType: "Video",
+			Path: "/media/dead.strm", Size: 320, RunTimeTicks: tenMin,
+			MediaSources: []embyMediaSource{{
+				ID: "ms-dead", Container: "mp4", Protocol: "Http",
+				SupportsDirectPlay: true, SupportsDirectStream: true,
+			}},
+		},
+		"strm-ok": {
+			ID: "strm-ok", Name: "SmallStrm", Type: "Episode", MediaType: "Video",
+			Path: "/media/small.strm", Size: 340, RunTimeTicks: tenMin,
+			MediaSources: []embyMediaSource{{
+				ID: "ms-ok", Container: "mp4", Protocol: "Http",
+				SupportsDirectPlay: true, SupportsDirectStream: true,
+			}},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users/test-user/Items":
+			list := []embyItem{items["strm-big"], items["strm-dead"], items["strm-ok"]}
+			_ = json.NewEncoder(w).Encode(listResp{TotalRecordCount: ptrInt(len(list)), Items: list})
+		case "/Users/test-user/Items/strm-big":
+			_ = json.NewEncoder(w).Encode(items["strm-big"])
+		case "/Users/test-user/Items/strm-dead":
+			_ = json.NewEncoder(w).Encode(items["strm-dead"])
+		case "/Users/test-user/Items/strm-ok":
+			_ = json.NewEncoder(w).Encode(items["strm-ok"])
+		case "/Videos/strm-big/stream.mp4":
+			http.Redirect(w, r, ext.URL+"/big.mp4", http.StatusFound)
+		case "/Videos/strm-dead/stream.mp4":
+			http.Redirect(w, r, ext.URL+"/dead.mp4", http.StatusFound)
+		case "/Videos/strm-ok/stream.mp4":
+			http.Redirect(w, r, ext.URL+"/small.mp4", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	d := newTestEmby(srv)
+	cfg := ka.Config{MinMinutes: 5, MaxMinutes: 25, MaxMB: 100, PreferPlayed: false}
+	v, err := d.KeepalivePick(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("KeepalivePick() unexpected error = %v", err)
+	}
+	if v.ID != "strm-ok" || v.Size != okSize {
+		t.Fatalf("KeepalivePick() = %+v, want strm-ok with probed size %d", v, okSize)
+	}
+
+	// Same-origin Emby 403 on both HEAD and GET Range must still report ErrAuth.
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users/test-user/Items":
+			_ = json.NewEncoder(w).Encode(listResp{TotalRecordCount: ptrInt(1), Items: []embyItem{items["strm-ok"]}})
+		case "/Users/test-user/Items/strm-ok":
+			_ = json.NewEncoder(w).Encode(items["strm-ok"])
+		case "/Videos/strm-ok/stream.mp4":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer authSrv.Close()
+
+	dAuth := newTestEmby(authSrv)
+	if _, err := dAuth.KeepalivePick(context.Background(), cfg, nil); !errors.Is(err, ka.ErrAuth) {
+		t.Fatalf("same-origin 403 KeepalivePick() error = %v, want ErrAuth", err)
+	}
+}
+
+func TestKeepalivePlayExternal403DoesNotReturnErrAuth(t *testing.T) {
+	setTestFFmpegPath(t, "ffmpeg")
+	const totalTicks = 10 * ticksPerSecond
+
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer ext.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users/test-user/Items/vid1":
+			_ = json.NewEncoder(w).Encode(embyItem{
+				ID: "vid1", Type: "Movie", MediaType: "Video", RunTimeTicks: totalTicks,
+				MediaSources: []embyMediaSource{{ID: "src1", Container: "mp4", Size: 10 << 20, RunTimeTicks: totalTicks, SupportsDirectPlay: true}},
+			})
+		case "/Items/vid1/PlaybackInfo":
+			_ = json.NewEncoder(w).Encode(embyPlaybackInfoResp{
+				PlaySessionID: "sess-ext-403",
+				MediaSources:  []embyMediaSource{{ID: "src1", Container: "mp4", Size: 10 << 20, RunTimeTicks: totalTicks, SupportsDirectPlay: true}},
+			})
+		case "/Videos/vid1/stream.mp4":
+			http.Redirect(w, r, ext.URL+"/forbidden.mp4", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	d := newTestEmby(srv)
+	err := d.KeepalivePlay(context.Background(), ka.Video{ID: "vid1", SourceID: "src1", Ticks: totalTicks}, 0, nil)
+	if !errors.Is(err, ka.ErrMedia) || errors.Is(err, ka.ErrAuth) {
+		t.Fatalf("external CDN 403 KeepalivePlay() error = %v, want ErrMedia (not ErrAuth)", err)
+	}
+}

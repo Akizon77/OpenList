@@ -1,13 +1,16 @@
 package keepalive
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
+	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 )
 
@@ -252,5 +255,87 @@ func TestFailureAndExpiry(t *testing.T) {
 	s.failure(m, &r, &RetryAfterError{48 * time.Hour}, now)
 	if r.Next.Before(now.Add(48 * time.Hour)) {
 		t.Fatal("ignored retry-after")
+	}
+}
+
+type liveStub struct {
+	stub
+	pickStarted  chan struct{}
+	pickRelease  chan struct{}
+	playProgress chan struct{}
+	playRelease  chan struct{}
+}
+
+func (p *liveStub) KeepalivePick(ctx context.Context, _ Config, _ []string) (Video, error) {
+	if p.pickStarted != nil {
+		close(p.pickStarted)
+		select {
+		case <-p.pickRelease:
+		case <-ctx.Done():
+			return Video{}, ctx.Err()
+		}
+	}
+	return Video{ID: "movie", Name: "live-clip", Ticks: 600 * ticksPerSecond}, nil
+}
+
+func (p *liveStub) KeepalivePlay(ctx context.Context, v Video, offset int64, f func(int64, int64)) error {
+	p.plays.Add(1)
+	f(120*ticksPerSecond, 4096)
+	if p.playProgress != nil {
+		close(p.playProgress)
+		select {
+		case <-p.playRelease:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	f(v.Ticks-ticksPerSecond, 8192) // near EOF (1s short of duration)
+	return p.failed
+}
+
+func TestLiveProgressPickingStatusAndFailureLog(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.StandardLogger().Out
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	s, c, _ := service(t)
+	p := &liveStub{
+		stub:         stub{account: "live", failed: errors.New("stop failed: api_key=supersecret")},
+		pickStarted:  make(chan struct{}),
+		pickRelease:  make(chan struct{}),
+		playProgress: make(chan struct{}),
+		playRelease:  make(chan struct{}),
+	}
+	s.Attach(1, "/live", "", c, p, false)
+	wait(t, s, 1, "scheduled")
+
+	if err := s.Action(1, "run"); err != nil {
+		t.Fatal(err)
+	}
+	<-p.pickStarted
+	if st := s.Status(1); st.Status != "picking" || !st.Running {
+		t.Fatalf("expected picking status during KeepalivePick, got %+v", st)
+	}
+	close(p.pickRelease)
+
+	<-p.playProgress
+	// Live progress must be visible immediately without waiting for the 10s DB checkpoint.
+	if st := s.Status(1); st.Status != "playing" || st.Position != 120*ticksPerSecond || st.Bytes != 4096 {
+		t.Fatalf("expected immediate in-memory progress, got %+v", st)
+	}
+	close(p.playRelease)
+
+	// Near-EOF stop error should transition to verifying instead of replaying from scratch.
+	st := wait(t, s, 1, "verifying")
+	if st.Failures != 1 {
+		t.Fatalf("expected 1 failure recorded, got %+v", st)
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "keepalive storage 1 (/live) failed") || !strings.Contains(logged, "api_key=[redacted]") {
+		t.Fatalf("expected sanitized failure log, got %q", logged)
+	}
+	if strings.Contains(logged, "supersecret") {
+		t.Fatalf("failure log leaked secret: %q", logged)
 	}
 }

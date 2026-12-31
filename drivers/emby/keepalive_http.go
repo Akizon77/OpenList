@@ -20,6 +20,7 @@ import (
 
 const (
 	keepaliveDeviceID      = "mahiro-keepalive"
+	keepaliveHeadTimeout   = 5 * time.Second
 	keepaliveProbeTimeout  = 10 * time.Second
 	keepaliveMaxRedirects  = 10
 	keepaliveMaxErrorBytes = 512
@@ -157,6 +158,31 @@ func parseEmbyTime(raw string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return t, true
+}
+
+func (d *Emby) isEmbyOrigin(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	serverURL, err := url.Parse(strings.TrimRight(strings.TrimSpace(d.URL), "/"))
+	if err != nil {
+		return false
+	}
+	return sameOrigin(serverURL, u)
+}
+
+func (d *Emby) classifyStreamHTTPStatus(resp *http.Response, action, target string, afterRead bool) error {
+	if resp == nil {
+		return fmt.Errorf("emby %s failed: target=%s", action, target)
+	}
+	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+		resp.Request != nil && resp.Request.URL != nil && !d.isEmbyOrigin(resp.Request.URL) {
+		if afterRead {
+			return fmt.Errorf("external %s returned status %d for %s", action, resp.StatusCode, target)
+		}
+		return fmt.Errorf("%w: external %s returned status %d for %s", ka.ErrMedia, action, resp.StatusCode, target)
+	}
+	return classifyHTTPStatus(resp.StatusCode, resp.Header.Get("Retry-After"), action, target)
 }
 
 func classifyHTTPStatus(status int, retryAfter string, action, target string) error {
@@ -405,46 +431,48 @@ func (d *Emby) probeStreamSize(ctx context.Context, itemID, mediaType string, so
 		return 0, fmt.Errorf("%w: %v", ka.ErrMedia, err)
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, keepaliveProbeTimeout)
-	defer cancel()
 	client := d.keepaliveHTTPClient(true)
 
-	// 1. Try HEAD first.
-	headReq, err := d.newUpstreamMediaRequest(probeCtx, http.MethodHead, streamURL, nil)
+	// 1. Try HEAD first with a shorter timeout; presigned cloud URLs and proxies
+	// commonly reject HEAD (403/405/connection error) while serving GET Range.
+	headCtx, headCancel := context.WithTimeout(ctx, keepaliveHeadTimeout)
+	headReq, err := d.newUpstreamMediaRequest(headCtx, http.MethodHead, streamURL, nil)
 	if err != nil {
+		headCancel()
 		return 0, err
 	}
 	resp, err := client.Do(headReq)
 	if err != nil {
+		headCancel()
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		return 0, fmt.Errorf("emby keepalive HEAD probe failed for %s: %s", redactURL(streamURL), sanitizeErrorText(embyRequestCause(err).Error()))
-	}
-	_, _ = io.CopyN(io.Discard, resp.Body, keepaliveMaxErrorBytes)
-	_ = resp.Body.Close()
+		// Fall through to GET bytes=0-0 probe when HEAD fails at the transport layer.
+	} else {
+		_, _ = io.CopyN(io.Discard, resp.Body, keepaliveMaxErrorBytes)
+		_ = resp.Body.Close()
+		headCancel()
 
-	switch resp.StatusCode {
-	case http.StatusOK:
-		if resp.ContentLength > 0 {
-			return resp.ContentLength, nil
-		}
-		if cl, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Content-Length")), 10, 64); err == nil && cl > 0 {
-			return cl, nil
-		}
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests,
-		http.StatusNotFound, http.StatusGone, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
-		return 0, classifyHTTPStatus(resp.StatusCode, resp.Header.Get("Retry-After"), "keepalive probe", itemID)
-	case http.StatusMethodNotAllowed, http.StatusNotImplemented, http.StatusBadRequest:
-		// Fall through to GET bytes=0-0 probe.
-	default:
-		if resp.StatusCode >= 500 {
-			return 0, classifyHTTPStatus(resp.StatusCode, resp.Header.Get("Retry-After"), "keepalive probe", itemID)
+		switch resp.StatusCode {
+		case http.StatusOK:
+			if resp.ContentLength > 0 {
+				return resp.ContentLength, nil
+			}
+			if cl, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Content-Length")), 10, 64); err == nil && cl > 0 {
+				return cl, nil
+			}
+		case http.StatusTooManyRequests,
+			http.StatusNotFound, http.StatusGone, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+			return 0, d.classifyStreamHTTPStatus(resp, "keepalive probe", itemID, false)
+		default:
+			// Fall through to GET bytes=0-0 on 401/403 (presigned GET URLs), 405/501/400, or 5xx.
 		}
 	}
 
 	// 2. Fall back to bounded GET Range: bytes=0-0.
-	rangeReq, err := d.newUpstreamMediaRequest(probeCtx, http.MethodGet, streamURL, http.Header{"Range": {"bytes=0-0"}})
+	rangeCtx, rangeCancel := context.WithTimeout(ctx, keepaliveProbeTimeout)
+	defer rangeCancel()
+	rangeReq, err := d.newUpstreamMediaRequest(rangeCtx, http.MethodGet, streamURL, http.Header{"Range": {"bytes=0-0"}})
 	if err != nil {
 		return 0, err
 	}
@@ -476,7 +504,7 @@ func (d *Emby) probeStreamSize(ctx context.Context, itemID, mediaType string, so
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests,
 		http.StatusNotFound, http.StatusGone, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
 		_, _ = io.CopyN(io.Discard, rangeResp.Body, keepaliveMaxErrorBytes)
-		return 0, classifyHTTPStatus(rangeResp.StatusCode, rangeResp.Header.Get("Retry-After"), "keepalive range probe", itemID)
+		return 0, d.classifyStreamHTTPStatus(rangeResp, "keepalive range probe", itemID, false)
 	default:
 		_, _ = io.CopyN(io.Discard, rangeResp.Body, keepaliveMaxErrorBytes)
 		if rangeResp.StatusCode >= 500 {
