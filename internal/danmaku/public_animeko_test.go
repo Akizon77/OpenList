@@ -686,3 +686,132 @@ func TestServiceParallelPublicSearchPriorityAndTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestAnimekoV2DualPoolMergeAndPendingRetry(t *testing.T) {
+	epID, ok := encodeAnimekoEpisodeID(1738540)
+	if !ok {
+		t.Fatal("failed to encode episode id")
+	}
+
+	t.Run("merges ani and dandanplay pools after PENDING retry", func(t *testing.T) {
+		var aniCalls, ddCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assertFullBrowserHeaders(t, r, false, browserAcceptJSON)
+			switch r.URL.Path {
+			case "/v2/danmaku/episodes/1738540/ani":
+				aniCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "READY",
+					"items": []any{
+						map[string]any{"id": "a-1", "playTime": 12000, "color": -1, "text": "Ani社区弹幕", "location": "NORMAL", "origin": "ANIMEKO"},
+						map[string]any{"id": "a-1", "playTime": 12000, "color": -1, "text": "重复去重", "location": "NORMAL", "origin": "ANIMEKO"},
+					},
+				})
+			case "/v2/danmaku/episodes/1738540/dandanplay":
+				n := ddCalls.Add(1)
+				if n == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"status":            "PENDING",
+						"retryAfterSeconds": 1,
+						"items":             []any{},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":              "READY",
+					"dandanplayEpisodeId": 193080006,
+					"items": []any{
+						map[string]any{"id": "dd-1", "playTime": 2500, "color": 16711680, "text": "簽", "location": "TOP", "origin": "BAHA"},
+						map[string]any{"id": "dd-2", "playTime": 30000, "color": 255, "text": "底部评论", "location": "BOTTOM", "origin": "DANDANPLAY"},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		client := NewAnimekoPublicClient(AnimekoPublicConfig{
+			DanmakuBaseURLs: []string{server.URL},
+		}, server.Client())
+		client.pendingRetryDelay = func(int) time.Duration { return 5 * time.Millisecond }
+
+		res, err := client.Comments(context.Background(), epID)
+		if err != nil {
+			t.Fatalf("Comments() error = %v", err)
+		}
+		if res.Partial {
+			t.Fatalf("Partial = true, want false")
+		}
+		if res.Count != 3 || len(res.Comments) != 3 {
+			t.Fatalf("got %d comments (%#v), want 3", res.Count, res.Comments)
+		}
+		if res.Comments[0].Text != "簽" || res.Comments[0].Time != 2.5 || res.Comments[0].Mode != 1 || res.Comments[0].Color != "#ff0000" {
+			t.Fatalf("comment[0] = %#v", res.Comments[0])
+		}
+		if res.Comments[1].Text != "Ani社区弹幕" || res.Comments[1].Time != 12 || res.Comments[1].Color != "#ffffff" {
+			t.Fatalf("comment[1] = %#v", res.Comments[1])
+		}
+		if res.Comments[2].Text != "底部评论" || res.Comments[2].Time != 30 || res.Comments[2].Mode != 2 || res.Comments[2].Color != "#0000ff" {
+			t.Fatalf("comment[2] = %#v", res.Comments[2])
+		}
+		if aniCalls.Load() != 1 || ddCalls.Load() != 2 {
+			t.Fatalf("calls ani=%d dd=%d, want 1 and 2", aniCalls.Load(), ddCalls.Load())
+		}
+	})
+
+	t.Run("returns ani pool as non-partial when dandanplay is UNMATCHED", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v2/danmaku/episodes/1738540/ani":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "READY",
+					"items":  []any{map[string]any{"id": "a-1", "playTime": 1000, "color": 16777215, "text": "only ani", "location": "NORMAL", "origin": "ANIMEKO"}},
+				})
+			case "/v2/danmaku/episodes/1738540/dandanplay":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "UNMATCHED", "items": []any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		client := NewAnimekoPublicClient(AnimekoPublicConfig{DanmakuBaseURLs: []string{server.URL}}, server.Client())
+		res, err := client.Comments(context.Background(), epID)
+		if err != nil {
+			t.Fatalf("Comments() error = %v", err)
+		}
+		if res.Partial || res.Count != 1 || res.Comments[0].Text != "only ani" {
+			t.Fatalf("res = %#v", res)
+		}
+	})
+
+	t.Run("marks result partial when dandanplay stays PENDING or UNAVAILABLE", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v2/danmaku/episodes/1738540/ani":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "READY",
+					"items":  []any{map[string]any{"id": "a-1", "playTime": 1000, "color": 16777215, "text": "ani ok", "location": "NORMAL", "origin": "ANIMEKO"}},
+				})
+			case "/v2/danmaku/episodes/1738540/dandanplay":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "PENDING", "retryAfterSeconds": 1, "items": []any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		client := NewAnimekoPublicClient(AnimekoPublicConfig{DanmakuBaseURLs: []string{server.URL}}, server.Client())
+		client.pendingRetryDelay = func(int) time.Duration { return 2 * time.Millisecond }
+		client.poolPendingTimeout = 50 * time.Millisecond
+
+		res, err := client.Comments(context.Background(), epID)
+		if err != nil {
+			t.Fatalf("Comments() error = %v", err)
+		}
+		if !res.Partial || res.Count != 1 || res.Comments[0].Text != "ani ok" {
+			t.Fatalf("res = %#v, want Partial=true with ani comment", res)
+		}
+	})
+}

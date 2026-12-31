@@ -24,11 +24,13 @@ const (
 
 	defaultBangumiAPIBaseURL = "https://api.bgm.tv"
 
-	animekoMetaTTL           = 6 * time.Hour
-	maxAnimekoSubjectMatches = 6
-	animekoFetchWorkers      = 4
-	animekoEpisodesPageLimit = 100
-	animekoEpisodesMaxPages  = 5
+	animekoMetaTTL             = 6 * time.Hour
+	maxAnimekoSubjectMatches   = 6
+	animekoFetchWorkers        = 4
+	animekoEpisodesPageLimit   = 100
+	animekoEpisodesMaxPages    = 5
+	animekoPoolPendingTimeout  = 10 * time.Second
+	animekoPoolPendingMaxPolls = 3
 )
 
 var defaultAnimekoDanmakuBaseURLs = []string{
@@ -49,10 +51,12 @@ type AnimekoPublicConfig struct {
 // AnimekoPublicClient resolves Bangumi.tv episode IDs via bangumi-data / api.bgm.tv
 // and fetches public danmaku from Animeko's danmaku server.
 type AnimekoPublicClient struct {
-	cfg          AnimekoPublicConfig
-	httpClient   *http.Client
-	bangumiData  *BangumiDataStore
-	episodeCache *ttlCache[[]EpisodeCandidate]
+	cfg                AnimekoPublicConfig
+	httpClient         *http.Client
+	bangumiData        *BangumiDataStore
+	episodeCache       *ttlCache[[]EpisodeCandidate]
+	poolPendingTimeout time.Duration
+	pendingRetryDelay  func(retryAfterSeconds int) time.Duration
 }
 
 // NewAnimekoPublicClient constructs an AnimekoPublicClient with sensible defaults.
@@ -68,11 +72,23 @@ func NewAnimekoPublicClient(cfg AnimekoPublicConfig, httpClient *http.Client) *A
 	}
 	cfg.DanmakuBaseURLs = normalizeURLList(cfg.DanmakuBaseURLs, defaultAnimekoDanmakuBaseURLs, true)
 	return &AnimekoPublicClient{
-		cfg:          cfg,
-		httpClient:   client,
-		bangumiData:  store,
-		episodeCache: newTTLCache[[]EpisodeCandidate](512),
+		cfg:                cfg,
+		httpClient:         client,
+		bangumiData:        store,
+		episodeCache:       newTTLCache[[]EpisodeCandidate](512),
+		poolPendingTimeout: animekoPoolPendingTimeout,
+		pendingRetryDelay:  defaultAnimekoPendingDelay,
 	}
+}
+
+func defaultAnimekoPendingDelay(retryAfterSeconds int) time.Duration {
+	if retryAfterSeconds <= 0 {
+		return 2 * time.Second
+	}
+	if retryAfterSeconds > 5 {
+		retryAfterSeconds = 5
+	}
+	return time.Duration(retryAfterSeconds) * time.Second
 }
 
 // IsAnimekoEpisodeID reports whether episodeID belongs to the Animeko public provider namespace.
@@ -160,13 +176,126 @@ func (c *AnimekoPublicClient) SearchEpisodes(ctx context.Context, query string) 
 	return nil, firstErr
 }
 
-// Comments fetches and parses public Animeko danmaku for a namespaced Bangumi.tv episode ID.
+// Comments fetches and merges public Animeko v2 danmaku pools (Ani community pool +
+// server-cached Dandanplay pool) for a namespaced Bangumi.tv episode ID, falling back to
+// the legacy v1 endpoint if v2 endpoints are unavailable.
 func (c *AnimekoPublicClient) Comments(ctx context.Context, episodeID int64) (CommentsResult, error) {
 	bgmEpID, ok := decodeAnimekoEpisodeID(episodeID)
 	if !ok {
 		return CommentsResult{}, fmt.Errorf("invalid animeko episode id")
 	}
 
+	var (
+		aniRes animekoPoolFetchResult
+		ddRes  animekoPoolFetchResult
+		wg     sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		aniRes = c.fetchV2Pool(ctx, bgmEpID, "ani")
+	}()
+	go func() {
+		defer wg.Done()
+		ddRes = c.fetchV2Pool(ctx, bgmEpID, "dandanplay")
+	}()
+	wg.Wait()
+
+	if aniRes.ok || ddRes.ok {
+		partial := aniRes.partial || ddRes.partial || !aniRes.ok || !ddRes.ok
+		return mergeAnimekoV2Pools(aniRes.items, ddRes.items, partial), nil
+	}
+	if ctx.Err() != nil {
+		return CommentsResult{}, ctx.Err()
+	}
+
+	return c.fetchV1Comments(ctx, bgmEpID)
+}
+
+type animekoPoolFetchResult struct {
+	ok      bool
+	partial bool
+	items   []animekoPoolItem
+	err     error
+}
+
+func (c *AnimekoPublicClient) fetchV2Pool(ctx context.Context, bgmEpID int64, poolKind string) animekoPoolFetchResult {
+	pendingBudget := c.poolPendingTimeout
+	if pendingBudget <= 0 {
+		pendingBudget = animekoPoolPendingTimeout
+	}
+	deadline := time.Now().Add(pendingBudget)
+
+	for attempt := 0; attempt <= animekoPoolPendingMaxPolls; attempt++ {
+		resp, err := c.fetchV2PoolOnce(ctx, bgmEpID, poolKind)
+		if err != nil {
+			return animekoPoolFetchResult{err: err}
+		}
+
+		status := strings.ToUpper(strings.TrimSpace(resp.Status))
+		switch status {
+		case "READY":
+			return animekoPoolFetchResult{ok: true, items: resp.Items}
+		case "UNMATCHED":
+			return animekoPoolFetchResult{ok: true}
+		case "UNAVAILABLE":
+			return animekoPoolFetchResult{ok: true, partial: true}
+		case "PENDING":
+			if attempt >= animekoPoolPendingMaxPolls {
+				return animekoPoolFetchResult{ok: true, partial: true}
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return animekoPoolFetchResult{ok: true, partial: true}
+			}
+			delayFn := c.pendingRetryDelay
+			if delayFn == nil {
+				delayFn = defaultAnimekoPendingDelay
+			}
+			wait := delayFn(resp.RetryAfterSeconds)
+			if wait > remaining {
+				wait = remaining
+			}
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return animekoPoolFetchResult{err: ctx.Err()}
+				}
+			}
+		default:
+			if len(resp.Items) > 0 {
+				return animekoPoolFetchResult{ok: true, items: resp.Items}
+			}
+			return animekoPoolFetchResult{err: fmt.Errorf("unexpected animeko %s pool status %q", poolKind, resp.Status)}
+		}
+	}
+	return animekoPoolFetchResult{ok: true, partial: true}
+}
+
+func (c *AnimekoPublicClient) fetchV2PoolOnce(ctx context.Context, bgmEpID int64, poolKind string) (animekoPoolResponse, error) {
+	var lastErr error
+	for _, baseURL := range c.cfg.DanmakuBaseURLs {
+		endpoint := fmt.Sprintf("%s/v2/danmaku/episodes/%d/%s", baseURL, bgmEpID, poolKind)
+		var resp animekoPoolResponse
+		if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return animekoPoolResponse{}, err
+			}
+			continue
+		}
+		return resp, nil
+	}
+	if lastErr != nil {
+		return animekoPoolResponse{}, lastErr
+	}
+	return animekoPoolResponse{}, fmt.Errorf("failed to fetch animeko v2 %s pool for episode %d", poolKind, bgmEpID)
+}
+
+func (c *AnimekoPublicClient) fetchV1Comments(ctx context.Context, bgmEpID int64) (CommentsResult, error) {
 	var lastErr error
 	for _, baseURL := range c.cfg.DanmakuBaseURLs {
 		endpoint := fmt.Sprintf("%s/v1/danmaku/%d", baseURL, bgmEpID)
@@ -571,6 +700,76 @@ func normalizeBangumiPlatform(platform string) string {
 		return "ova"
 	default:
 		return "tv"
+	}
+}
+
+type animekoPoolResponse struct {
+	Status              string            `json:"status"`
+	RetryAfterSeconds   int               `json:"retryAfterSeconds"`
+	DandanplayEpisodeID *int64            `json:"dandanplayEpisodeId"`
+	Items               []animekoPoolItem `json:"items"`
+}
+
+type animekoPoolItem struct {
+	ID       string  `json:"id"`
+	PlayTime float64 `json:"playTime"`
+	Color    int64   `json:"color"`
+	Text     string  `json:"text"`
+	Location string  `json:"location"`
+	Origin   string  `json:"origin"`
+	Quality  int     `json:"quality"`
+}
+
+func mergeAnimekoV2Pools(aniItems, dandanItems []animekoPoolItem, partial bool) CommentsResult {
+	total := len(aniItems) + len(dandanItems)
+	comments := make([]Danmu, 0, total)
+	seen := make(map[string]struct{}, total)
+
+	appendPool := func(poolKind string, items []animekoPoolItem) {
+		for _, item := range items {
+			text := strings.TrimSpace(item.Text)
+			if text == "" {
+				continue
+			}
+			playTimeMs := item.PlayTime
+			if math.IsNaN(playTimeMs) || math.IsInf(playTimeMs, 0) || playTimeMs < 0 {
+				continue
+			}
+			seconds := playTimeMs / 1000.0
+			mode := animekoLocationMode(item.Location)
+
+			var key string
+			if id := strings.TrimSpace(item.ID); id != "" {
+				origin := strings.ToUpper(strings.TrimSpace(item.Origin))
+				key = poolKind + ":" + origin + ":" + id
+			} else {
+				key = fmt.Sprintf("%s:%.3f|%d|%s", poolKind, seconds, mode, text)
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+
+			comments = append(comments, Danmu{
+				Text:  text,
+				Mode:  mode,
+				Color: formatAnimekoColor(item.Color),
+				Time:  seconds,
+			})
+		}
+	}
+
+	appendPool("ani", aniItems)
+	appendPool("dandanplay", dandanItems)
+
+	sort.SliceStable(comments, func(i, j int) bool {
+		return comments[i].Time < comments[j].Time
+	})
+
+	return CommentsResult{
+		Comments: comments,
+		Count:    len(comments),
+		Partial:  partial,
 	}
 }
 
