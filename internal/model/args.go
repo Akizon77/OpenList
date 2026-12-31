@@ -29,6 +29,7 @@ type Link struct {
 	URL         string        `json:"url"`    // most common way
 	Header      http.Header   `json:"header"` // needed header (for url)
 	RangeReader RangeReaderIF `json:"-"`      // recommended way if can't use URL
+	PrivateURL  bool          `json:"-"`      // Do not relay upstream URL or error details to clients.
 	// Nil preserves the default proxy header forwarding policy.
 	RequestHeaderAllowlist []string `json:"-"`
 
@@ -50,6 +51,7 @@ func (l *Link) Clone() *Link {
 		URL:                    l.URL,
 		Header:                 l.Header,
 		RangeReader:            l.RangeReader,
+		PrivateURL:             l.PrivateURL,
 		RequestHeaderAllowlist: l.RequestHeaderAllowlist,
 		Concurrency:            l.Concurrency,
 		PartSize:               l.PartSize,

@@ -23,7 +23,7 @@ func EmbyProxy(c *gin.Context) {
 		return
 	}
 	d, ok := storage.(*emby.Emby)
-	if !ok || !d.WebProxy {
+	if !ok {
 		common.ErrorStrResp(c, "Emby server proxy is not enabled", http.StatusForbidden)
 		return
 	}
@@ -38,7 +38,7 @@ func EmbyProxy(c *gin.Context) {
 		if errors.As(err, &upstreamStatus) {
 			status = int(upstreamStatus)
 		}
-		common.ErrorPage(c, err, status)
+		common.ErrorPage(c, errors.New("Emby proxy request failed"), status)
 		return
 	}
 	defer response.Body.Close()

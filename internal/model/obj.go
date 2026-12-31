@@ -157,6 +157,17 @@ func UnwrapObjName(obj Obj) Obj {
 	return obj
 }
 
+// IsResumeCurrent is display metadata only. It never changes the object's path.
+func IsResumeCurrent(obj Obj) bool {
+	if current, ok := obj.(interface{ IsResumeCurrent() bool }); ok {
+		return current.IsResumeCurrent()
+	}
+	if wrapper, ok := obj.(ObjUnwrap); ok {
+		return IsResumeCurrent(wrapper.Unwrap())
+	}
+	return false
+}
+
 func GetThumb(obj Obj) (thumb string, ok bool) {
 	for {
 		switch o := obj.(type) {

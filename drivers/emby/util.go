@@ -1,6 +1,7 @@
 package emby
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -33,6 +34,7 @@ func (d *Emby) getResumeItems(ctx context.Context) ([]embyItem, error) {
 	}
 	query.Set("Recursive", "true")
 	query.Set("MediaTypes", "Video")
+	query.Set("Fields", embyItemFields+",Type,SeriesId,SeasonId,UserData")
 	query.Set("SortBy", "DatePlayed")
 	query.Set("SortOrder", "Descending")
 	items, err := d.getPagedItems(ctx, "/Users/"+userID+"/Items/Resume", query)
@@ -40,20 +42,28 @@ func (d *Emby) getResumeItems(ctx context.Context) ([]embyItem, error) {
 		return nil, err
 	}
 	for i := range items {
-		if strings.TrimSpace(items[i].UserData.LastPlayedDate) != "" {
+		it := &items[i]
+		if it.IsFolder || it.ID == "" || (it.UserData.LastPlayedDate != "" && !it.needsSeasonDetail()) {
 			continue
 		}
-		detail, detailErr := d.getItemDetail(ctx, items[i].ID)
+		detail, detailErr := d.getItemDetail(ctx, it.ID)
 		if detailErr != nil {
 			continue
 		}
-		items[i].UserData.LastPlayedDate = detail.UserData.LastPlayedDate
+		it.UserData.LastPlayedDate = cmp.Or(it.UserData.LastPlayedDate, detail.UserData.LastPlayedDate)
+		it.Type = cmp.Or(it.Type, detail.Type)
+		it.SeriesID = cmp.Or(it.SeriesID, detail.SeriesID)
+		it.SeasonID = cmp.Or(it.SeasonID, detail.SeasonID)
+		it.SeriesName = cmp.Or(strings.TrimSpace(it.SeriesName), detail.SeriesName)
+		it.ParentIndex = cmp.Or(it.ParentIndex, detail.ParentIndex)
 	}
 	return items, nil
 }
 
 func (d *Emby) getPagedItems(ctx context.Context, endpoint string, query url.Values) ([]embyItem, error) {
-	query.Set("Fields", embyItemFields)
+	if query.Get("Fields") == "" {
+		query.Set("Fields", embyItemFields)
+	}
 	items := make([]embyItem, 0)
 	for startIndex := 0; ; {
 		var page listResp

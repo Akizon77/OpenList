@@ -189,10 +189,7 @@ func (d *Emby) resolveItemParentPath(ctx context.Context, item embyItem, id stri
 }
 
 func (d *Emby) searchResume(ctx context.Context, args driver.DriverSearchArgs) ([]model.SearchNode, int64, error) {
-	if args.Scope == 1 {
-		return nil, 0, nil
-	}
-	items, err := d.getResumeItems(ctx)
+	items, err := d.resumeEntries(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -200,7 +197,7 @@ func (d *Emby) searchResume(ctx context.Context, args driver.DriverSearchArgs) (
 	keywords := strings.Fields(strings.ToLower(args.Keywords))
 	matched := make([]model.SearchNode, 0, len(items))
 	for _, item := range items {
-		if item.IsFolder {
+		if (args.Scope == 1 && !item.IsFolder) || (args.Scope == 2 && item.IsFolder) {
 			continue
 		}
 		name := embySearchName(item)

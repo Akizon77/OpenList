@@ -1,11 +1,12 @@
 package driver
 
 type Config struct {
-	Name      string `json:"name"`
-	LocalSort bool   `json:"local_sort"`
-	OnlyProxy bool   `json:"only_proxy"`
-	NoCache   bool   `json:"no_cache"`
-	NoUpload  bool   `json:"no_upload"`
+	Name            string `json:"name"`
+	LocalSort       bool   `json:"local_sort"`
+	NativeProxyOnly bool   `json:"-"` // Hide configurable proxy policies for drivers enforcing local relay.
+	OnlyProxy       bool   `json:"only_proxy"`
+	NoCache         bool   `json:"no_cache"`
+	NoUpload        bool   `json:"no_upload"`
 	// if need get message from user, such as validate code
 	NeedMs      bool   `json:"need_ms"`
 	DefaultRoot string `json:"default_root"`

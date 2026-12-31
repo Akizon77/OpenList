@@ -3,8 +3,12 @@ package emby
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +20,7 @@ import (
 	"github.com/Eyevinn/hls-m3u8/m3u8"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	internalnet "github.com/OpenListTeam/OpenList/v4/internal/net"
+	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/internal/sign"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
@@ -39,12 +44,26 @@ func embyProxyHeaders(deviceID string) http.Header {
 	}
 }
 
-func embyProxyURL(ctx context.Context, requestPath, rawURL, deviceID string, playlist bool) string {
+// Use a separate key domain from link signing. Random nonces are prepended by GCM.
+func proxyCipher() (cipher.AEAD, error) {
+	secret := setting.GetStr(conf.Token)
+	if secret == "" {
+		return nil, errors.New("missing Emby proxy secret")
+	}
+	key := sha256.Sum256([]byte("openlist/emby/resource/v1\x00" + secret))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+func embyProxyURL(ctx context.Context, aead cipher.AEAD, requestPath, rawURL, deviceID string, playlist bool) string {
 	if rawURL == "" {
 		return ""
 	}
 	data, _ := json.Marshal(embyProxyResource{URL: rawURL, DeviceID: deviceID, Playlist: playlist})
-	resource := base64.RawURLEncoding.EncodeToString(data)
+	resource := base64.RawURLEncoding.EncodeToString(aead.Seal(nil, nil, data, []byte(requestPath)))
 	query := url.Values{
 		"resource": {resource},
 		"sign":     {sign.SignEmby(requestPath, resource)},
@@ -53,11 +72,11 @@ func embyProxyURL(ctx context.Context, requestPath, rawURL, deviceID string, pla
 	return api + "/ep" + utils.EncodePath(requestPath, true) + "?" + query.Encode()
 }
 
-func (d *Emby) proxyPlaybackInfo(ctx context.Context, requestPath string, info *embyPlaybackInfo) {
+func (d *Emby) proxyPlaybackInfo(ctx context.Context, aead cipher.AEAD, requestPath string, info *embyPlaybackInfo) {
 	proxy := func(rawURL string) string {
-		return embyProxyURL(ctx, requestPath, rawURL, info.DeviceID, playbackURLType(rawURL, "") == "m3u8")
+		return embyProxyURL(ctx, aead, requestPath, rawURL, info.DeviceID, playbackURLType(rawURL, "") == "m3u8")
 	}
-	info.PlaybackURL = proxy(info.PlaybackURL)
+	info.PlaybackURL = embyProxyURL(ctx, aead, requestPath, info.PlaybackURL, info.DeviceID, info.PlaybackType == "m3u8" || playbackURLType(info.PlaybackURL, "") == "m3u8")
 	for i := range info.MediaSources {
 		source := &info.MediaSources[i]
 		source.DirectURL = proxy(source.DirectURL)
@@ -75,6 +94,14 @@ func (d *Emby) OpenProxyResource(request *http.Request, requestPath, encoded str
 	data, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
 		return nil, err
+	}
+	aead, err := proxyCipher()
+	if err != nil {
+		return nil, err
+	}
+	data, err = aead.Open(nil, nil, data, []byte(requestPath))
+	if err != nil {
+		return nil, errors.New("invalid Emby proxy resource")
 	}
 	var resource embyProxyResource
 	if err := json.Unmarshal(data, &resource); err != nil {
@@ -101,7 +128,7 @@ func (d *Emby) OpenProxyResource(request *http.Request, requestPath, encoded str
 		header = embyProxyHeaders(resource.DeviceID)
 		method = http.MethodGet
 	}
-	response, err := internalnet.RequestHttp(request.Context(), method, header, target.String())
+	response, err := internalnet.RequestPrivateHTTP(request.Context(), method, header, target.String())
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +137,7 @@ func (d *Emby) OpenProxyResource(request *http.Request, requestPath, encoded str
 	}
 	defer response.Body.Close()
 	content, err := rewriteEmbyPlaylist(response.Body, response.Request.URL, func(rawURL string, playlist bool) string {
-		return embyProxyURL(request.Context(), requestPath, rawURL, resource.DeviceID, playlist)
+		return embyProxyURL(request.Context(), aead, requestPath, rawURL, resource.DeviceID, playlist)
 	})
 	if err != nil {
 		return nil, err

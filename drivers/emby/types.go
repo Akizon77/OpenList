@@ -18,22 +18,25 @@ type listResp struct {
 }
 
 type embyItem struct {
-	MediaSources  []embyMediaSource `json:"MediaSources"`
-	Name          string            `json:"Name"`
-	ID            string            `json:"Id"`
-	ParentID      string            `json:"ParentId"`
-	Type          string            `json:"Type"`
-	MediaType     string            `json:"MediaType"`
-	Path          string            `json:"Path"`
-	SeriesName    string            `json:"SeriesName"`
-	OriginalTitle string            `json:"OriginalTitle"`
-	IndexNumber   *int              `json:"IndexNumber"`
-	ParentIndex   *int              `json:"ParentIndexNumber"`
-	IsFolder      bool              `json:"IsFolder"`
-	Size          int64             `json:"Size"`
-	RunTimeTicks  int64             `json:"RunTimeTicks"`
-	DateCreated   string            `json:"DateCreated"`
-	UserData      embyUserData      `json:"UserData"`
+	resumeEpisodeID string            // Only populated on virtual season folders.
+	MediaSources    []embyMediaSource `json:"MediaSources"`
+	Name            string            `json:"Name"`
+	ID              string            `json:"Id"`
+	ParentID        string            `json:"ParentId"`
+	Type            string            `json:"Type"`
+	MediaType       string            `json:"MediaType"`
+	Path            string            `json:"Path"`
+	SeriesID        string            `json:"SeriesId"`
+	SeasonID        string            `json:"SeasonId"`
+	SeriesName      string            `json:"SeriesName"`
+	OriginalTitle   string            `json:"OriginalTitle"`
+	IndexNumber     *int              `json:"IndexNumber"`
+	ParentIndex     *int              `json:"ParentIndexNumber"`
+	IsFolder        bool              `json:"IsFolder"`
+	Size            int64             `json:"Size"`
+	RunTimeTicks    int64             `json:"RunTimeTicks"`
+	DateCreated     string            `json:"DateCreated"`
+	UserData        embyUserData      `json:"UserData"`
 }
 
 type embyMediaSource struct {

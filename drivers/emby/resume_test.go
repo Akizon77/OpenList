@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 )
@@ -92,8 +93,7 @@ func TestResumeItemsPaginateWithinConfiguredRoot(t *testing.T) {
 				items := make([]embyItem, count)
 				for i := range items {
 					items[i] = embyItem{
-						ID: fmt.Sprintf("item-%d", start+i), Name: "Episode", SeriesName: "Series",
-						ParentIndex: intPointer(1), IndexNumber: intPointer(2),
+						ID: fmt.Sprintf("item-%d", start+i), Name: "Movie", Type: "Movie",
 						MediaSources: []embyMediaSource{{ID: "source", Container: "mkv"}},
 						UserData:     embyUserData{LastPlayedDate: "2026-09-15T12:34:56Z"},
 					}
@@ -112,7 +112,7 @@ func TestResumeItemsPaginateWithinConfiguredRoot(t *testing.T) {
 				t.Fatalf("requests = %d, objects = %d", requests, len(objects))
 			}
 			first := objects[0]
-			if first.GetID() != "item-0" || first.GetName() != "Series Episode - [S01E02] (IDitem-0).mkv" ||
+			if first.GetID() != "item-0" || first.GetName() != "Movie (IDitem-0).mkv" ||
 				first.IsDir() || first.GetPath() != path.Join(folderPath, first.GetName()) {
 				t.Fatalf("resume media = %#v", first)
 			}
@@ -231,5 +231,151 @@ func TestPlaybackStopRefreshesResumeDirectory(t *testing.T) {
 	objects, err := op.List(ctx, d, folderPath, args)
 	if err != nil || len(objects) != 0 || resumeRequests != 2 {
 		t.Fatalf("refreshed list = %#v, error = %v, requests = %d", objects, err, resumeRequests)
+	}
+}
+
+func TestResumeSeasonNavigationAndSearch(t *testing.T) {
+	episode := func(n int) embyItem {
+		return embyItem{ID: fmt.Sprintf("e%d", n), Type: "Episode", Name: fmt.Sprintf("Part %d.mkv", n),
+			SeriesName: "Show", SeriesID: "series", SeasonID: "s2", ParentID: "s2", ParentIndex: intPointer(2), IndexNumber: intPointer(n),
+			UserData: embyUserData{LastPlayedDate: "2026-12-30T13:00:00Z"}}
+	}
+	older := episode(1)
+	older.SeasonID = "s1"
+	older.ParentIndex = intPointer(1)
+	older.UserData.LastPlayedDate = "2026-12-28T13:00:00Z"
+	movie := embyItem{ID: "m", Type: "Movie", Name: "Movie.mkv", UserData: embyUserData{LastPlayedDate: "2026-12-29T13:00:00Z"}}
+	third := episode(3)
+	third.MediaSources = []embyMediaSource{{ID: "source", MediaStreams: []embyMediaStream{
+		{Index: 1, Type: "Subtitle", IsExternal: true, Codec: "srt", DisplayTitle: "English"},
+		{Index: 2, Type: "Audio", IsExternal: true, Codec: "aac", DisplayTitle: "Commentary", DeliveryURL: "/audio.aac"},
+	}}}
+	var stopped atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var items []embyItem
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/Users/test-user/Views":
+		case "/Users/test-user/Items/Resume":
+			if !strings.Contains(q.Get("Fields"), "SeasonId") || !strings.Contains(q.Get("Fields"), "SeriesId") {
+				t.Errorf("resume fields: %v", q)
+			}
+			current := third
+			if stopped.Load() {
+				current = episode(4)
+			}
+			items = []embyItem{older, movie, current}
+		case "/Users/test-user/Items":
+			if q.Get("ParentId") != "s2" {
+				t.Errorf("unexpected season: %v", q)
+			}
+			if q.Get("SearchTerm") == "Part 3" {
+				items = []embyItem{third}
+			} else {
+				if q.Get("Recursive") != "false" {
+					t.Errorf("expected non-recursive list: %v", q)
+				}
+				items = []embyItem{episode(4), third, episode(1), episode(2)}
+			}
+		case "/Sessions/Playing/Stopped":
+			stopped.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(listResp{Items: items, TotalRecordCount: intPointer(len(items))})
+	}))
+	defer server.Close()
+	d := newTestEmby(server)
+	d.Status = op.WORK
+	d.MountPath = "/resume-navigation"
+	d.CacheExpiration = 30
+	t.Cleanup(func() { op.Cache.DeleteDirectoryTree(d, "/") })
+	ctx := context.Background()
+	root := "/" + embyResumeFolderName
+	list := func(dir string) []model.Obj {
+		t.Helper()
+		objs, err := op.List(ctx, d, dir, model.ListArgs{SkipHook: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return objs
+	}
+	objs := list(root)
+	if len(objs) != 2 || !objs[0].IsDir() || objs[0].GetName() != "Show 第2季 (IDs2)" || objs[1].GetID() != "m" || objs[1].IsDir() {
+		t.Fatalf("unexpected resume entries: %+v", objs)
+	}
+	season := path.Join(root, objs[0].GetName())
+	checkSeason := func(current string) []model.Obj {
+		t.Helper()
+		files := list(season)
+		if len(files) != 6 {
+			t.Fatalf("expected full season with sidecars, got %d", len(files))
+		}
+		for i, id := range []string{"e1", "e2", "e3", "", "", "e4"} {
+			f := files[i]
+			if id != "" && f.GetID() != id || model.IsResumeCurrent(f) != (f.GetID() == current) || strings.Contains(f.GetName(), "*") {
+				t.Fatalf("unexpected episode %d: %v, current=%v", i, f.GetName(), model.IsResumeCurrent(f))
+			}
+		}
+		if !strings.HasSuffix(files[3].GetName(), ".English.srt") || !strings.HasSuffix(files[4].GetName(), ".Commentary.aac") {
+			t.Fatal("sidecars lost")
+		}
+		return files
+	}
+	before := checkSeason("e3")
+	for _, tc := range []struct {
+		parent, keyword string
+		scope           int
+		name            string
+	}{
+		{root, "show", 1, objs[0].GetName()}, {root, "movie", 2, objs[1].GetName()}, {season, "Part 3", 2, before[2].GetName()},
+	} {
+		nodes, total, err := d.Search(ctx, driver.DriverSearchArgs{Parent: tc.parent, Keywords: tc.keyword, Scope: tc.scope, Page: 1, PerPage: 5})
+		if err != nil || total != 1 || len(nodes) != 1 || nodes[0].Parent != tc.parent || nodes[0].Name != tc.name || nodes[0].IsDir != (tc.scope == 1) {
+			t.Fatalf("search %q: %v, %v, %v", tc.keyword, nodes, total, err)
+		}
+	}
+	if err := d.reportPlayback(ctx, embyPlaybackStopMethod, "e4", embyPlaybackReportRequest{PlaySessionID: "session"}); err != nil {
+		t.Fatal(err)
+	}
+	after := checkSeason("e4")
+	for i, f := range before {
+		if f.GetPath() != after[i].GetPath() {
+			t.Fatalf("path changed after playback: %s", f.GetPath())
+		}
+	}
+	normal, err := d.List(ctx, &model.Object{ID: "s2", Path: "/Show/Season 2", IsFolder: true}, model.ListArgs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range normal {
+		if model.IsResumeCurrent(f) {
+			t.Fatal("marker leaked to normal library")
+		}
+	}
+}
+
+func TestResumeMissingSeasonMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users/test-user/Items/Resume":
+			_, _ = w.Write([]byte(`{"Items":[{"Id":"a","Name":"First","Type":"Episode","UserData":{"LastPlayedDate":"2026-01-01T00:00:00Z"}},{"Id":"b","Name":"Unresolved.mkv","Type":"Episode"}],"TotalRecordCount":2}`))
+		case "/Users/test-user/Items/a":
+			_, _ = w.Write([]byte(`{"Id":"a","SeriesName":"Show","SeriesId":"s","SeasonId":"specials","ParentIndexNumber":0}`))
+		case "/Users/test-user/Items/b":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected endpoint %s", r.URL)
+		}
+	}))
+	defer server.Close()
+	d := newTestEmby(server)
+	entries, err := d.List(context.Background(), &model.Object{ID: embyResumeFolderID, Path: "/" + embyResumeFolderName}, model.ListArgs{})
+	if err != nil || len(entries) != 2 || entries[0].GetName() != "Show 第0季 (IDspecials)" || entries[1].IsDir() || entries[1].GetID() != "b" {
+		t.Fatalf("expected special season and file fallback: %v, %v", entries, err)
 	}
 }

@@ -143,9 +143,11 @@ func (d *Emby) Other(ctx context.Context, args model.OtherArgs) (interface{}, er
 		if err != nil {
 			return nil, err
 		}
-		if d.WebProxy {
-			d.proxyPlaybackInfo(ctx, utils.GetFullPath(d.MountPath, args.Obj.GetPath()), info)
+		aead, err := proxyCipher()
+		if err != nil {
+			return nil, err
 		}
+		d.proxyPlaybackInfo(ctx, aead, utils.GetFullPath(d.MountPath, args.Obj.GetPath()), info)
 		return info, nil
 	case embyPlaybackStartMethod, embyPlaybackProgressMethod, embyPlaybackStopMethod:
 		var req embyPlaybackReportRequest
@@ -259,7 +261,7 @@ func (d *Emby) buildPlaybackInfo(ctx context.Context, itemID string, req embyPla
 			if playbackMode == "transcode" {
 				return nil, planErr
 			}
-			info.PlaybackError = planErr.Error()
+			info.PlaybackError = "Emby playback negotiation failed"
 			log.WithError(planErr).Warnf("emby web playback plan failed for item %s; using original stream", itemID)
 		} else if plannedSource := selectPlaybackSource(plan.MediaSources, selectedSource.ID); plannedSource != nil {
 			selectedMediaSource := getPlaybackMediaSource(info.MediaSources, selectedSource.ID)
@@ -589,7 +591,7 @@ func (d *Emby) reportPlayback(ctx context.Context, method, itemID string, req em
 		return err
 	}
 	if method == embyPlaybackStopMethod {
-		op.Cache.DeleteDirectory(d, "/"+embyResumeFolderName)
+		op.Cache.DeleteDirectoryTree(d, "/"+embyResumeFolderName)
 	}
 	return nil
 }

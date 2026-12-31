@@ -118,3 +118,45 @@ func TestEmbyHeadersAcrossProxyModes(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbyPrivateProxyResponse(t *testing.T) {
+	previous := conf.Conf
+	conf.Conf = conf.DefaultConfig("data")
+	t.Cleanup(func() { conf.Conf = previous })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Location", r.URL.String())
+		w.Header().Set("X-Upstream-URL", r.URL.String())
+		if r.URL.Query().Has("fail") {
+			http.Error(w, r.URL.String(), http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = io.WriteString(w, "video")
+	}))
+	defer upstream.Close()
+	d := &emby.Emby{Addition: emby.Addition{URL: upstream.URL, LinkMethod: "download"}}
+	d.SetStorage(model.Storage{Proxy: model.Proxy{DownProxyURL: "https://proxy.invalid", WebdavPolicy: "302_redirect"}})
+	if !ShouldProxy(d, "movie.mp4") || GenerateDownProxyURL(d.GetStorage(), "/movie.mp4") != "" {
+		t.Fatal("expected local proxy")
+	}
+	file := &model.Object{ID: "item", Name: "movie.mp4", Size: 5}
+	link, err := d.Link(context.Background(), file, model.LinkArgs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link = link.Clone()
+	link.URL = upstream.URL + "/stream?api_key=private-token"
+	req := httptest.NewRequest(http.MethodGet, "/p/movie.mp4", nil)
+	w := httptest.NewRecorder()
+	if err := Proxy(w, req, link, file); err != nil {
+		t.Fatal(err)
+	}
+	if w.Body.String() != "video" || w.Header().Get("Content-Type") != "video/mp4" || strings.Contains(fmt.Sprint(w.Header()), "private-token") {
+		t.Fatalf("unexpected proxy response %v", w.Header())
+	}
+	link.URL += "&fail=1"
+	err = Proxy(httptest.NewRecorder(), req, link, file)
+	if err == nil || !strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "private-token") {
+		t.Fatalf("unexpected upstream error: %v", err)
+	}
+}

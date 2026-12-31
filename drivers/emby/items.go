@@ -27,7 +27,7 @@ func (d *Emby) getItemDetail(ctx context.Context, fileID string) (*embyItem, err
 	_, userID := d.auth()
 	var detail embyItem
 	query := url.Values{}
-	query.Set("Fields", "Type,SeriesName,OriginalTitle,ParentIndexNumber,IndexNumber,MediaSources,MediaType,RunTimeTicks,UserData")
+	query.Set("Fields", "Type,SeriesId,SeasonId,SeriesName,OriginalTitle,ParentIndexNumber,IndexNumber,MediaSources,MediaType,RunTimeTicks,UserData")
 	if err := d.getJSON(ctx, "/Users/"+userID+"/Items/"+fileID, query, &detail, "item detail"); err != nil {
 		return nil, err
 	}

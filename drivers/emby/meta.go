@@ -16,11 +16,14 @@ type Addition struct {
 }
 
 var config = driver.Config{
-	Name:        "Emby",
-	LocalSort:   true,
-	NoUpload:    true,
-	DefaultRoot: "",
-	CheckStatus: true,
+	Name:            "Emby",
+	NoLinkURL:       true,
+	OnlyProxy:       true,
+	NativeProxyOnly: true,
+	LocalSort:       true,
+	NoUpload:        true,
+	DefaultRoot:     "",
+	CheckStatus:     true,
 }
 
 func init() {

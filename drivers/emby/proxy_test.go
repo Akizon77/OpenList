@@ -3,6 +3,7 @@ package emby
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -32,6 +33,15 @@ func setupEmbyProxyTest(t *testing.T) context.Context {
 		op.Cache.ClearAll()
 	})
 	return context.WithValue(context.Background(), conf.ApiUrlKey, "http://client.test/base")
+}
+
+func testProxyCipher(t *testing.T) cipher.AEAD {
+	t.Helper()
+	aead, err := proxyCipher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return aead
 }
 
 func proxyBrowserHeaders() http.Header {
@@ -66,7 +76,7 @@ func checkProxyFingerprint(t *testing.T, request *http.Request) {
 	}
 }
 
-func TestPlaybackInfoProxyOnlyWhenEnabled(t *testing.T) {
+func TestPlaybackInfoAlwaysProxied(t *testing.T) {
 	ctx := setupEmbyProxyTest(t)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{
@@ -97,12 +107,6 @@ func TestPlaybackInfoProxyOnlyWhenEnabled(t *testing.T) {
 			info.PlaybackURL, info.MediaSources[0].DirectURL,
 			info.MediaSources[0].AudioStreams[0].URL, info.MediaSources[0].SubtitleStreams[0].URL,
 		} {
-			if !enabled {
-				if !strings.HasPrefix(raw, upstream.URL+"/") {
-					t.Errorf("disabled proxy changed URL: %s", raw)
-				}
-				continue
-			}
 			u, err := url.Parse(raw)
 			if err != nil {
 				t.Fatal(err)
@@ -129,7 +133,7 @@ func TestProxyResourceRangeHeadAndConditionalRequests(t *testing.T) {
 	}))
 	defer upstream.Close()
 	d := newTestEmby(upstream)
-	raw := embyProxyURL(ctx, "/library/movie.mp4", upstream.URL+"/stream", "mahiro-web-test", false)
+	raw := embyProxyURL(ctx, testProxyCipher(t), "/library/movie.mp4", upstream.URL+"/stream", "mahiro-web-test", false)
 	u, _ := url.Parse(raw)
 	for _, test := range []struct {
 		method, rangeValue, etag, body string
@@ -214,7 +218,7 @@ func TestHLSProxyRewritesRedirectedPlaylistsAndResources(t *testing.T) {
 		}
 		return content
 	}
-	masterBody := fetch(embyProxyURL(ctx, "/library/movie.mp4", upstream.URL+"/master.m3u8", "mahiro-web-test", true))
+	masterBody := fetch(embyProxyURL(ctx, testProxyCipher(t), "/library/movie.mp4", upstream.URL+"/master.m3u8", "mahiro-web-test", true))
 	parsed, _, err := m3u8.DecodeFrom(bytes.NewReader(masterBody), true)
 	if err != nil {
 		t.Fatal(err)
@@ -237,7 +241,7 @@ func TestHLSProxyRewritesRedirectedPlaylistsAndResources(t *testing.T) {
 
 func TestEmbyProxySignatureBindsPathAndResource(t *testing.T) {
 	ctx := setupEmbyProxyTest(t)
-	u, _ := url.Parse(embyProxyURL(ctx, "/library/movie.mp4", "https://emby.test/movie", "device", false))
+	u, _ := url.Parse(embyProxyURL(ctx, testProxyCipher(t), "/library/movie.mp4", "https://emby.test/movie", "device", false))
 	resource, signature := u.Query().Get("resource"), u.Query().Get("sign")
 	data, _ := json.Marshal(embyProxyResource{URL: "https://other.test/movie", DeviceID: "device"})
 	tampered := base64.RawURLEncoding.EncodeToString(data)
@@ -249,6 +253,47 @@ func TestEmbyProxySignatureBindsPathAndResource(t *testing.T) {
 	} {
 		if err := sign.VerifyEmby(test.path, test.resource, test.signature); err == nil {
 			t.Errorf("accepted tampered proxy request: %#v", test)
+		}
+	}
+}
+
+func TestForcedProxyStorage(t *testing.T) {
+	d := &Emby{}
+	for _, policy := range []string{"", "302_redirect", "use_proxy_url", "native_proxy"} {
+		d.SetStorage(model.Storage{MountPath: "/library", Proxy: model.Proxy{WebdavPolicy: policy, DownProxyURL: "https://external.invalid", DisableProxySign: true, ProxyRange: true}})
+		if !d.Config().MustProxy() || !d.Config().NoLinkURL || d.MountPath != "/library" || d.Proxy != (model.Proxy{WebProxy: true, WebdavPolicy: "native_proxy"}) {
+			t.Fatalf("unsafe mount settings for %q: %+v", policy, d.Proxy)
+		}
+	}
+	for _, item := range op.GetDriverInfoMap()["Emby"].Common {
+		switch item.Name {
+		case "web_proxy", "webdav_policy", "down_proxy_url", "disable_proxy_sign", "proxy_range":
+			t.Errorf("unexpected proxy setting %s", item.Name)
+		}
+	}
+	if link, err := d.Link(context.Background(), &model.Object{ID: "1"}, model.LinkArgs{Redirect: true}); err == nil || link != nil {
+		t.Fatal("redirect returned upstream link")
+	}
+}
+
+func TestProxyResourceConfidentiality(t *testing.T) {
+	ctx := setupEmbyProxyTest(t)
+	const target = "https://emby.invalid/video?api_key=private-token"
+	const path = "/library/movie.mp4"
+	raw := embyProxyURL(ctx, testProxyCipher(t), path, target, "device", false)
+	u, _ := url.Parse(raw)
+	token := u.Query().Get("resource")
+	data, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || bytes.Contains(data, []byte("emby.invalid")) || bytes.Contains(data, []byte("private-token")) || json.Valid(data) {
+		t.Fatal("resource exposes upstream information")
+	}
+	d := &Emby{}
+	req := httptest.NewRequest("GET", raw, nil)
+	legacy, _ := json.Marshal(embyProxyResource{URL: target})
+	data[len(data)-1] ^= 1
+	for _, tc := range []struct{ path, resource string }{{"/other", token}, {path, base64.RawURLEncoding.EncodeToString(legacy)}, {path, base64.RawURLEncoding.EncodeToString(data)}} {
+		if _, err := d.OpenProxyResource(req, tc.path, tc.resource); err == nil || err.Error() != "invalid Emby proxy resource" {
+			t.Fatalf("unexpected validation result: %v", err)
 		}
 	}
 }

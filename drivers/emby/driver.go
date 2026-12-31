@@ -15,6 +15,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
 
 type Emby struct {
@@ -25,6 +26,12 @@ type Emby struct {
 	token  string
 	userID string
 	authMu sync.Mutex
+}
+
+// Override saved policies on every load, including mounts created before mandatory proxying.
+func (d *Emby) SetStorage(storage model.Storage) {
+	storage.Proxy = model.Proxy{WebProxy: true, WebdavPolicy: "native_proxy"}
+	d.Storage = storage
 }
 
 func (d *Emby) Config() driver.Config {
@@ -76,16 +83,21 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 	}
 
 	var (
-		items []embyItem
-		err   error
+		currentID string
+		items     []embyItem
+		err       error
 	)
 	switch parentID {
 	case embyResumeFolderID:
-		items, err = d.getResumeItems(ctx)
+		items, err = d.resumeEntries(ctx)
 	case "":
 		items, err = d.getViews(ctx)
 	default:
 		items, err = d.getItems(ctx, parentID)
+		if season, ok := dir.(*resumeSeason); ok {
+			currentID = season.currentID
+			sortSeason(items)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -97,7 +109,7 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 	}
 
 	objs := make([]model.Obj, 0, len(items)+1)
-	if parentID == strings.TrimSpace(d.RootFolderID) {
+	if parentPath == "/" && parentID == strings.TrimSpace(d.RootFolderID) {
 		objs = append(objs, &model.Object{
 			ID:       embyResumeFolderID,
 			Name:     embyResumeFolderName,
@@ -130,8 +142,19 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 		}
 		if it.IsFolder {
 			obj.Size = 0
+			if parentID == embyResumeFolderID {
+				// A refreshed resume list can outlive a stale season listing after
+				// playback on another device. Rebuild that listing on next access.
+				op.Cache.DeleteDirectory(d, path.Join(parentPath, utils.MappingName(displayName)))
+				objs = append(objs, &resumeSeason{Object: obj, currentID: it.resumeEpisodeID})
+				continue
+			}
 		}
-		objs = append(objs, obj)
+		if currentID != "" && id == currentID && !it.IsFolder {
+			objs = append(objs, &currentEpisode{obj})
+		} else {
+			objs = append(objs, obj)
+		}
 		objs = append(objs, d.sidecarObjects(it, parentPath, displayName, modified)...)
 	}
 	return objs, nil
@@ -195,6 +218,9 @@ func formatItemDisplayName(it embyItem) string {
 }
 
 func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
+	if args.Redirect {
+		return nil, fmt.Errorf("Emby requires server proxying")
+	}
 	if ref, ok := decodeSidecarRef(file.GetID()); ok {
 		sidecarURL, err := d.sidecarURL(ref)
 		if err != nil {
@@ -203,6 +229,7 @@ func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*
 		return &model.Link{
 			URL:                    sidecarURL,
 			Header:                 embyProxyHeaders(embyDeviceID),
+			PrivateURL:             true,
 			RequestHeaderAllowlist: embyProxyRequestHeaders,
 		}, nil
 	}
@@ -254,6 +281,7 @@ func (d *Emby) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*
 	return &model.Link{
 		URL:                    linkURL,
 		Header:                 embyProxyHeaders(embyDeviceID),
+		PrivateURL:             true,
 		RequestHeaderAllowlist: embyProxyRequestHeaders,
 	}, nil
 }

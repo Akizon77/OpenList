@@ -90,7 +90,7 @@ func GetRangeReaderFromLink(size int64, link *model.Link) (model.RangeReaderIF, 
 		header := net.ProcessHeaderWithAllowlist(requestHeader, link.Header, link.RequestHeaderAllowlist)
 		header = http_range.ApplyRangeToHttpHeader(httpRange, header)
 
-		response, err := net.RequestHttp(ctx, "GET", header, link.URL)
+		response, err := net.RequestLinkHTTP(ctx, "GET", header, link)
 		if err != nil {
 			if _, ok := errs.UnwrapOrSelf(err).(net.HttpStatusCodeError); ok {
 				return nil, err

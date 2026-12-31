@@ -312,8 +312,8 @@ func TestSearchEmbyResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resume dir-only Search() error = %v", err)
 	}
-	if total != 0 || len(nodes) != 0 || calls.Load() != 0 {
-		t.Fatalf("resume dir-only Search() = (%#v, %d, calls=%d), want empty without API call", nodes, total, calls.Load())
+	if total != 0 || len(nodes) != 0 || calls.Load() != 1 {
+		t.Fatalf("resume dir-only Search() = (%#v, %d, calls=%d), want empty after checking resume folders", nodes, total, calls.Load())
 	}
 
 	for _, scope := range []int{0, 2} {

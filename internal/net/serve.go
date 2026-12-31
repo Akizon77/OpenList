@@ -320,6 +320,37 @@ func RequestHttp(ctx context.Context, httpMethod string, headerOverride http.Hea
 	return res, nil
 }
 
+func RequestLinkHTTP(ctx context.Context, method string, header http.Header, link *model.Link) (*http.Response, error) {
+	if link.PrivateURL {
+		return RequestPrivateHTTP(ctx, method, header, link.URL)
+	}
+	return RequestHttp(ctx, method, header, link.URL)
+}
+
+// RequestPrivateHTTP keeps signed upstream URLs out of errors and response headers.
+func RequestPrivateHTTP(ctx context.Context, method string, header http.Header, target string) (*http.Response, error) {
+	res, err := RequestHttp(ctx, method, header, target)
+	if err != nil {
+		var status HttpStatusCodeError
+		if stderrors.As(err, &status) {
+			return nil, status
+		}
+		return nil, stderrors.New("upstream request failed")
+	}
+	if res.StatusCode >= 300 && res.StatusCode < 400 && res.StatusCode != http.StatusNotModified {
+		res.Body.Close()
+		return nil, HttpStatusCodeError(http.StatusBadGateway)
+	}
+	for key := range res.Header {
+		switch http.CanonicalHeaderKey(key) {
+		case "Content-Type", "Content-Length", "Content-Range", "Content-Encoding", "Accept-Ranges", "Etag", "Last-Modified", "Cache-Control", "Expires", "Vary":
+		default:
+			delete(res.Header, key)
+		}
+	}
+	return res, nil
+}
+
 type HttpStatusCodeError int
 
 func (e HttpStatusCodeError) Error() string {

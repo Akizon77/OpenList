@@ -97,7 +97,7 @@ func redirect(c *gin.Context, link *model.Link) {
 func proxy(c *gin.Context, link *model.Link, file model.Obj, proxyRange bool) {
 	defer link.Close()
 	var err error
-	if link.URL != "" && setting.GetBool(conf.ForwardDirectLinkParams) {
+	if !link.PrivateURL && link.URL != "" && setting.GetBool(conf.ForwardDirectLinkParams) {
 		query := c.Request.URL.Query()
 		for _, v := range conf.SlicesMap[conf.IgnoreDirectLinkParams] {
 			query.Del(v)

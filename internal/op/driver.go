@@ -88,6 +88,49 @@ func getMainItems(config driver.Config) []driver.Item {
 			Help:     "The cache expiration rules for this storage",
 		})
 	}
+	if !config.NativeProxyOnly {
+		items = appendProxyItems(items, config)
+	}
+	if config.LocalSort {
+		items = append(items, []driver.Item{{
+			Name:    "order_by",
+			Type:    conf.TypeSelect,
+			Options: "name,size,modified",
+		}, {
+			Name:    "order_direction",
+			Type:    conf.TypeSelect,
+			Options: "asc,desc",
+		}}...)
+	}
+	items = append(items, driver.Item{
+		Name:    "extract_folder",
+		Type:    conf.TypeSelect,
+		Options: "front,back",
+	})
+	items = append(items, driver.Item{
+		Name:     "disable_index",
+		Type:     conf.TypeBool,
+		Default:  "false",
+		Required: true,
+	})
+	items = append(items, driver.Item{
+		Name:     "enable_sign",
+		Type:     conf.TypeBool,
+		Default:  "false",
+		Required: true,
+	})
+	items = append(items, driver.Item{
+		Name:     "seed_policy",
+		Type:     conf.TypeSelect,
+		Options:  "inherit,on,off",
+		Default:  "inherit",
+		Required: true,
+		Help:     "Override automatic transfer-seed generation for this storage",
+	})
+	return items
+}
+
+func appendProxyItems(items []driver.Item, config driver.Config) []driver.Item {
 	if config.MustProxy() {
 		items = append(items, driver.Item{
 			Name:     "webdav_policy",
@@ -145,44 +188,9 @@ func getMainItems(config driver.Config) []driver.Item {
 		Default: "false",
 		Help:    "Disable sign for Download proxy URL",
 	})
-	if config.LocalSort {
-		items = append(items, []driver.Item{{
-			Name:    "order_by",
-			Type:    conf.TypeSelect,
-			Options: "name,size,modified",
-		}, {
-			Name:    "order_direction",
-			Type:    conf.TypeSelect,
-			Options: "asc,desc",
-		}}...)
-	}
-	items = append(items, driver.Item{
-		Name:    "extract_folder",
-		Type:    conf.TypeSelect,
-		Options: "front,back",
-	})
-	items = append(items, driver.Item{
-		Name:     "disable_index",
-		Type:     conf.TypeBool,
-		Default:  "false",
-		Required: true,
-	})
-	items = append(items, driver.Item{
-		Name:     "enable_sign",
-		Type:     conf.TypeBool,
-		Default:  "false",
-		Required: true,
-	})
-	items = append(items, driver.Item{
-		Name:     "seed_policy",
-		Type:     conf.TypeSelect,
-		Options:  "inherit,on,off",
-		Default:  "inherit",
-		Required: true,
-		Help:     "Override automatic transfer-seed generation for this storage",
-	})
 	return items
 }
+
 func getAdditionalItems(t reflect.Type, defaultRoot string) []driver.Item {
 	var items []driver.Item
 	for i := 0; i < t.NumField(); i++ {
