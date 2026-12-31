@@ -32,6 +32,7 @@ const (
 )
 
 var defaultAnimekoDanmakuBaseURLs = []string{
+	"https://api.animeko.org",
 	"https://danmaku-global.myani.org",
 	"https://danmaku-cn.myani.org",
 }
@@ -252,6 +253,39 @@ type bgmEpisodeItem struct {
 	NameCN string  `json:"name_cn"`
 }
 
+type flexNumberString string
+
+func (f *flexNumberString) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*f = flexNumberString(strings.TrimSpace(s))
+		return nil
+	}
+	var num float64
+	if err := json.Unmarshal(data, &num); err == nil {
+		if !math.IsNaN(num) && !math.IsInf(num, 0) {
+			*f = flexNumberString(strconv.FormatFloat(num, 'f', -1, 64))
+		}
+		return nil
+	}
+	*f = ""
+	return nil
+}
+
+type animekoSubjectEpisode struct {
+	EpisodeID int64            `json:"episodeId"`
+	Sort      flexNumberString `json:"sort"`
+	Ep        flexNumberString `json:"ep"`
+	Type      string           `json:"type"`
+	Name      string           `json:"name"`
+	NameCN    string           `json:"nameCn"`
+}
+
 func (c *AnimekoPublicClient) fetchSubjectEpisodes(ctx context.Context, subjectID int64) ([]EpisodeCandidate, error) {
 	key := strconv.FormatInt(subjectID, 10)
 	return c.episodeCache.GetOrLoad(
@@ -260,47 +294,116 @@ func (c *AnimekoPublicClient) fetchSubjectEpisodes(ctx context.Context, subjectI
 		animekoMetaTTL,
 		func(eps []EpisodeCandidate) bool { return len(eps) > 0 },
 		func(loadCtx context.Context) ([]EpisodeCandidate, error) {
-			var out []EpisodeCandidate
-			seenEp := make(map[int64]struct{})
-			offset := 0
-			for page := 0; page < animekoEpisodesMaxPages; page++ {
-				endpoint := fmt.Sprintf("%s/v0/episodes?subject_id=%d&limit=%d&offset=%d",
-					c.cfg.BangumiAPIBaseURL, subjectID, animekoEpisodesPageLimit, offset)
-				var resp struct {
-					Data  []bgmEpisodeItem `json:"data"`
-					Total int              `json:"total"`
-				}
-				if err := c.doJSON(loadCtx, http.MethodGet, endpoint, nil, &resp); err != nil {
-					if len(out) > 0 {
-						break
-					}
-					return nil, err
-				}
-				for _, ep := range resp.Data {
-					if ep.ID <= 0 || (ep.Type != 0 && ep.Type != 1) {
-						continue
-					}
-					if _, dup := seenEp[ep.ID]; dup {
-						continue
-					}
-					encodedID, ok := encodeAnimekoEpisodeID(ep.ID)
-					if !ok {
-						continue
-					}
-					seenEp[ep.ID] = struct{}{}
-					out = append(out, EpisodeCandidate{
-						EpisodeID:    encodedID,
-						EpisodeTitle: formatBangumiEpisodeTitle(ep),
-					})
-				}
-				if len(resp.Data) == 0 || offset+len(resp.Data) >= resp.Total || len(resp.Data) < animekoEpisodesPageLimit {
-					break
-				}
-				offset += len(resp.Data)
+			episodes, animekoErr := c.fetchSubjectEpisodesFromAnimeko(loadCtx, subjectID)
+			if animekoErr == nil && len(episodes) > 0 {
+				return episodes, nil
 			}
-			return out, nil
+			if loadCtx.Err() != nil {
+				return nil, loadCtx.Err()
+			}
+			fallback, bgmErr := c.fetchSubjectEpisodesFromBangumiAPI(loadCtx, subjectID)
+			if bgmErr == nil && len(fallback) > 0 {
+				return fallback, nil
+			}
+			if animekoErr != nil {
+				return nil, animekoErr
+			}
+			return fallback, bgmErr
 		},
 	)
+}
+
+func (c *AnimekoPublicClient) fetchSubjectEpisodesFromAnimeko(ctx context.Context, subjectID int64) ([]EpisodeCandidate, error) {
+	var lastErr error
+	for _, baseURL := range c.cfg.DanmakuBaseURLs {
+		endpoint := fmt.Sprintf("%s/v2/subjects/%d", baseURL, subjectID)
+		var resp struct {
+			Episodes []animekoSubjectEpisode `json:"episodes"`
+		}
+		if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			continue
+		}
+		out := make([]EpisodeCandidate, 0, len(resp.Episodes))
+		seenEp := make(map[int64]struct{}, len(resp.Episodes))
+		for _, ep := range resp.Episodes {
+			if ep.EpisodeID <= 0 {
+				continue
+			}
+			epType := strings.ToUpper(strings.TrimSpace(ep.Type))
+			isSpecial := false
+			switch epType {
+			case "MAIN":
+				isSpecial = false
+			case "SPECIAL", "SP":
+				isSpecial = true
+			default:
+				continue
+			}
+			if _, dup := seenEp[ep.EpisodeID]; dup {
+				continue
+			}
+			encodedID, ok := encodeAnimekoEpisodeID(ep.EpisodeID)
+			if !ok {
+				continue
+			}
+			seenEp[ep.EpisodeID] = struct{}{}
+			out = append(out, EpisodeCandidate{
+				EpisodeID:    encodedID,
+				EpisodeTitle: formatAnimekoSubjectEpisodeTitle(ep, isSpecial),
+			})
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+		lastErr = fmt.Errorf("animeko subject %d returned no playable episodes", subjectID)
+	}
+	return nil, lastErr
+}
+
+func (c *AnimekoPublicClient) fetchSubjectEpisodesFromBangumiAPI(ctx context.Context, subjectID int64) ([]EpisodeCandidate, error) {
+	var out []EpisodeCandidate
+	seenEp := make(map[int64]struct{})
+	offset := 0
+	for page := 0; page < animekoEpisodesMaxPages; page++ {
+		endpoint := fmt.Sprintf("%s/v0/episodes?subject_id=%d&limit=%d&offset=%d",
+			c.cfg.BangumiAPIBaseURL, subjectID, animekoEpisodesPageLimit, offset)
+		var resp struct {
+			Data  []bgmEpisodeItem `json:"data"`
+			Total int              `json:"total"`
+		}
+		if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			if len(out) > 0 {
+				break
+			}
+			return nil, err
+		}
+		for _, ep := range resp.Data {
+			if ep.ID <= 0 || (ep.Type != 0 && ep.Type != 1) {
+				continue
+			}
+			if _, dup := seenEp[ep.ID]; dup {
+				continue
+			}
+			encodedID, ok := encodeAnimekoEpisodeID(ep.ID)
+			if !ok {
+				continue
+			}
+			seenEp[ep.ID] = struct{}{}
+			out = append(out, EpisodeCandidate{
+				EpisodeID:    encodedID,
+				EpisodeTitle: formatBangumiEpisodeTitle(ep),
+			})
+		}
+		if len(resp.Data) == 0 || offset+len(resp.Data) >= resp.Total || len(resp.Data) < animekoEpisodesPageLimit {
+			break
+		}
+		offset += len(resp.Data)
+	}
+	return out, nil
 }
 
 func (c *AnimekoPublicClient) searchBangumiSubjects(ctx context.Context, query string) ([]animekoSubjectRef, error) {
@@ -399,6 +502,39 @@ func (c *AnimekoPublicClient) doJSON(ctx context.Context, method, endpoint strin
 		return fmt.Errorf("decode animeko public response: %w", err)
 	}
 	return nil
+}
+
+func formatAnimekoSubjectEpisodeTitle(ep animekoSubjectEpisode, isSpecial bool) string {
+	epStr := normalizePositiveNumberString(string(ep.Ep))
+	sortStr := normalizePositiveNumberString(string(ep.Sort))
+
+	numStr := epStr
+	if isSpecial {
+		numStr = sortStr
+		if numStr == "" {
+			numStr = epStr
+		}
+	} else if numStr == "" {
+		numStr = sortStr
+	}
+
+	titleText := strings.TrimSpace(ep.NameCN)
+	if titleText == "" {
+		titleText = strings.TrimSpace(ep.Name)
+	}
+	return formatBilibiliEpisodeTitle(numStr, titleText, isSpecial)
+}
+
+func normalizePositiveNumberString(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return ""
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 func formatBangumiEpisodeTitle(ep bgmEpisodeItem) string {

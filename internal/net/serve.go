@@ -380,8 +380,9 @@ func NewHttpClient() *http.Client {
 		insecureSkipVerify = conf.Conf.TlsInsecureSkipVerify
 	}
 	transport := &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecureSkipVerify},
+		Proxy:             http.ProxyFromEnvironment,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: insecureSkipVerify},
+		ForceAttemptHTTP2: true,
 	}
 
 	SetProxyIfConfigured(transport)

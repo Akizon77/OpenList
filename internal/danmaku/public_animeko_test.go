@@ -66,7 +66,7 @@ func assertFullBrowserHeaders(t *testing.T, r *http.Request, expectBilibiliSite 
 }
 
 func TestPublicAnimekoMatchesNonBilibiliBangumiSharesIndexAndConvertsDanmaku(t *testing.T) {
-	var bangumiDataCalls, bgmEpisodesCalls, primaryDanmakuCalls, fallbackDanmakuCalls, dandanCalls atomic.Int32
+	var bangumiDataCalls, animekoSubjectCalls, bgmEpisodesCalls, primaryDanmakuCalls, fallbackDanmakuCalls, dandanCalls atomic.Int32
 
 	bangumiDataServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertFullBrowserHeaders(t, r, false, browserAcceptJSON)
@@ -92,89 +92,90 @@ func TestPublicAnimekoMatchesNonBilibiliBangumiSharesIndexAndConvertsDanmaku(t *
 
 	bgmAPIServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertFullBrowserHeaders(t, r, false, browserAcceptJSON)
-		if r.URL.Path != "/v0/episodes" {
-			http.NotFound(w, r)
-			return
-		}
 		bgmEpisodesCalls.Add(1)
-		if got := r.URL.Query().Get("subject_id"); got != "554779" {
-			t.Errorf("subject_id = %q, want 554779", got)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"total": 4,
-			"data": []any{
-				map[string]any{"id": 1738535, "type": 0, "sort": 1, "ep": 1, "name": "第1話", "name_cn": "第一话"},
-				map[string]any{"id": 1738540, "type": 0, "sort": 6, "ep": 6, "name": "おわった／梅と先生／こまろのせかい", "name_cn": "玩完了／梅与老师／驹絽的世界"},
-				map[string]any{"id": 1738900, "type": 1, "sort": 1, "ep": 0, "name": "SP1", "name_cn": "特别篇"},
-				map[string]any{"id": 1738999, "type": 2, "sort": 1, "ep": 0, "name": "OP", "name_cn": "片头曲"},
-			},
-		})
+		http.Error(w, "api.bgm.tv should not be needed when Animeko /v2/subjects succeeds", http.StatusGatewayTimeout)
 	}))
 	defer bgmAPIServer.Close()
 
 	animekoPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertFullBrowserHeaders(t, r, false, browserAcceptJSON)
-		primaryDanmakuCalls.Add(1)
+		if strings.HasPrefix(r.URL.Path, "/v1/danmaku/") {
+			primaryDanmakuCalls.Add(1)
+		}
 		http.Error(w, "primary temporarily unavailable", http.StatusBadGateway)
 	}))
 	defer animekoPrimary.Close()
 
 	animekoSecondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertFullBrowserHeaders(t, r, false, browserAcceptJSON)
-		fallbackDanmakuCalls.Add(1)
-		if r.URL.Path != "/v1/danmaku/1738540" {
+		switch r.URL.Path {
+		case "/v2/subjects/554779":
+			animekoSubjectCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     554779,
+				"name":   "生徒会にも穴はある！",
+				"nameCn": "学生会也有洞！",
+				"episodes": []any{
+					map[string]any{"episodeId": 1738535, "type": "MAIN", "sort": "1", "ep": "1", "name": "第1話", "nameCn": "第一话"},
+					map[string]any{"episodeId": 1738540, "type": "MAIN", "sort": "6", "ep": "6", "name": "おわった／梅と先生／こまろのせかい", "nameCn": "玩完了／梅与老师／驹絽的世界"},
+					map[string]any{"episodeId": 1738900, "type": "SPECIAL", "sort": "1", "ep": nil, "name": "SP1", "nameCn": "特别篇"},
+					map[string]any{"episodeId": 1738999, "type": "OP", "sort": "1", "ep": nil, "name": "OP", "nameCn": ""},
+				},
+			})
+		case "/v1/danmaku/1738540":
+			fallbackDanmakuCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"danmakuList": []any{
+					map[string]any{
+						"id": "dm-2",
+						"danmakuInfo": map[string]any{
+							"playTime": 116842,
+							"color":    -1,
+							"text":     "魔",
+							"location": "NORMAL",
+						},
+					},
+					map[string]any{
+						"id": "dm-1",
+						"danmakuInfo": map[string]any{
+							"playTime": 5250,
+							"color":    -65536,
+							"text":     "前排打卡",
+							"location": "TOP",
+						},
+					},
+					map[string]any{
+						"id": "dm-2",
+						"danmakuInfo": map[string]any{
+							"playTime": 116842,
+							"color":    -1,
+							"text":     "重复弹幕应去重",
+							"location": "NORMAL",
+						},
+					},
+					map[string]any{
+						"id": "dm-3",
+						"danmakuInfo": map[string]any{
+							"playTime": 200000,
+							"color":    255,
+							"text":     "底部字幕",
+							"location": "BOTTOM",
+						},
+					},
+					map[string]any{
+						"id": "dm-4",
+						"danmakuInfo": map[string]any{
+							"playTime": 210000,
+							"color":    0,
+							"text":     "默认白色",
+							"location": "NORMAL",
+						},
+					},
+				},
+			})
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"danmakuList": []any{
-				map[string]any{
-					"id": "dm-2",
-					"danmakuInfo": map[string]any{
-						"playTime": 116842,
-						"color":    -1,
-						"text":     "魔",
-						"location": "NORMAL",
-					},
-				},
-				map[string]any{
-					"id": "dm-1",
-					"danmakuInfo": map[string]any{
-						"playTime": 5250,
-						"color":    -65536,
-						"text":     "前排打卡",
-						"location": "TOP",
-					},
-				},
-				map[string]any{
-					"id": "dm-2",
-					"danmakuInfo": map[string]any{
-						"playTime": 116842,
-						"color":    -1,
-						"text":     "重复弹幕应去重",
-						"location": "NORMAL",
-					},
-				},
-				map[string]any{
-					"id": "dm-3",
-					"danmakuInfo": map[string]any{
-						"playTime": 200000,
-						"color":    255,
-						"text":     "底部字幕",
-						"location": "BOTTOM",
-					},
-				},
-				map[string]any{
-					"id": "dm-4",
-					"danmakuInfo": map[string]any{
-						"playTime": 210000,
-						"color":    0,
-						"text":     "默认白色",
-						"location": "NORMAL",
-					},
-				},
-			},
-		})
 	}))
 	defer animekoSecondary.Close()
 
@@ -263,8 +264,11 @@ func TestPublicAnimekoMatchesNonBilibiliBangumiSharesIndexAndConvertsDanmaku(t *
 	if spRes.Status != MatchStatusMatched || spRes.EpisodeID != animekoEpisodeIDBase+1738900 {
 		t.Fatalf("SP result = %#v", spRes)
 	}
-	if bgmEpisodesCalls.Load() != 1 {
-		t.Fatalf("bgmEpisodesCalls = %d, want 1 (cached)", bgmEpisodesCalls.Load())
+	if animekoSubjectCalls.Load() != 1 {
+		t.Fatalf("animekoSubjectCalls = %d, want 1 (cached)", animekoSubjectCalls.Load())
+	}
+	if bgmEpisodesCalls.Load() != 0 {
+		t.Fatalf("bgmEpisodesCalls = %d, want 0 (Animeko /v2/subjects avoids slow api.bgm.tv)", bgmEpisodesCalls.Load())
 	}
 }
 
