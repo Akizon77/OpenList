@@ -591,7 +591,7 @@ func (d *Emby) reportPlayback(ctx context.Context, method, itemID string, req em
 		return err
 	}
 	if method == embyPlaybackStopMethod {
-		op.Cache.DeleteDirectoryTree(d, "/"+embyResumeFolderName)
+		op.Cache.DeleteDirectoryTree(d, ResumePath)
 	}
 	return nil
 }

@@ -22,7 +22,7 @@ func (d *Emby) Search(ctx context.Context, args driver.DriverSearchArgs) ([]mode
 	}
 
 	args.Parent = utils.FixAndCleanPath(args.Parent)
-	if args.Parent == "/"+embyResumeFolderName {
+	if args.Parent == ResumePath {
 		return d.searchResume(ctx, args)
 	}
 

@@ -94,7 +94,7 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 		items, err = d.getViews(ctx)
 	default:
 		items, err = d.getItems(ctx, parentID)
-		if season, ok := dir.(*resumeSeason); ok {
+		if season, ok := dir.(*resumeEntry); ok {
 			currentID = season.currentID
 			sortSeason(items)
 		}
@@ -146,11 +146,13 @@ func (d *Emby) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]
 				// A refreshed resume list can outlive a stale season listing after
 				// playback on another device. Rebuild that listing on next access.
 				op.Cache.DeleteDirectory(d, path.Join(parentPath, utils.MappingName(displayName)))
-				objs = append(objs, &resumeSeason{Object: obj, currentID: it.resumeEpisodeID})
+				objs = append(objs, &resumeEntry{Object: obj, currentID: it.resumeEpisodeID})
 				continue
 			}
 		}
-		if currentID != "" && id == currentID && !it.IsFolder {
+		if parentID == embyResumeFolderID {
+			objs = append(objs, &resumeEntry{Object: obj, currentID: id})
+		} else if currentID != "" && id == currentID && !it.IsFolder {
 			objs = append(objs, &currentEpisode{obj})
 		} else {
 			objs = append(objs, obj)

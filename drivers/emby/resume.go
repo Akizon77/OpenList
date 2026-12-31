@@ -4,18 +4,45 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 )
 
-// The real season ID is also the ParentId for listing and searching.
-// Keep playback state out of names so that changing episodes preserves paths.
-type resumeSeason struct {
+// Only direct children of the virtual resume folder carry this type. For a
+// series, Object.ID identifies the season and currentID identifies the episode.
+type resumeEntry struct {
 	*model.Object
 	currentID string
+}
+
+func IsResumeEntry(obj model.Obj) bool {
+	_, ok := model.UnwrapObjName(obj).(*resumeEntry)
+	return ok
+}
+
+// Remove only hides the selected resume item for this Emby user. Never issue a
+// media deletion, a played/unplayed update, or a playback position change.
+func (d *Emby) Remove(ctx context.Context, obj model.Obj) error {
+	entry, ok := obj.(*resumeEntry)
+	if !ok || entry.currentID == "" {
+		return errs.PermissionDenied
+	}
+	_, userID := d.auth()
+	if userID == "" {
+		return errs.PermissionDenied
+	}
+	endpoint := "/Users/" + url.PathEscape(userID) + "/Items/" + url.PathEscape(entry.currentID) + "/HideFromResume"
+	if err := d.postJSONWithDevice(ctx, endpoint, url.Values{"Hide": {"true"}}, nil, nil, "hide from resume", embyDeviceID); err != nil {
+		return fmt.Errorf("Emby failed to hide the selected resume item")
+	}
+	op.Cache.DeleteDirectoryTree(d, ResumePath)
+	return nil
 }
 
 type currentEpisode struct{ *model.Object }

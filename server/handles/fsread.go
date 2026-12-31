@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/drivers/emby"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
@@ -33,6 +34,7 @@ type DirReq struct {
 }
 
 type ObjResp struct {
+	IsResumeEntry   bool                       `json:"is_resume_entry,omitempty"`
 	IsResumeCurrent bool                       `json:"is_resume_current,omitempty"`
 	Name            string                     `json:"name"`
 	Size            int64                      `json:"size"`
@@ -233,6 +235,7 @@ func toObjsResp(objs []model.Obj, parent string, encrypt bool) []ObjResp {
 		thumb, _ := model.GetThumb(obj)
 		mountDetails, _ := model.GetStorageDetails(obj)
 		resp = append(resp, ObjResp{
+			IsResumeEntry:   emby.IsResumeEntry(obj),
 			IsResumeCurrent: model.IsResumeCurrent(obj),
 			Name:            obj.GetName(),
 			Size:            obj.GetSize(),

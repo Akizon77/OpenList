@@ -16,6 +16,7 @@ const (
 	embyItemFields       = "Path,Size,DateCreated,SeriesName,IndexNumber,ParentIndexNumber,MediaSources,MediaStreams"
 	embyResumeFolderID   = "emby-resume"
 	embyResumeFolderName = "继续观看"
+	ResumePath           = "/" + embyResumeFolderName
 )
 
 func (d *Emby) getItems(ctx context.Context, parentID string) ([]embyItem, error) {
