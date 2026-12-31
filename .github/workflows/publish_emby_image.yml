@@ -150,7 +150,8 @@ jobs:
           file: Dockerfile.ci
           push: true
           build-args: |
-            BASE_IMAGE_TAG=base
+            BASE_IMAGE_TAG=ffmpeg
+            INSTALL_FFMPEG=true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: ${{ env.PLATFORMS }}

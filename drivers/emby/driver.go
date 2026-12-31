@@ -13,6 +13,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
+	"github.com/OpenListTeam/OpenList/v4/internal/keepalive"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -32,6 +33,7 @@ type Emby struct {
 func (d *Emby) SetStorage(storage model.Storage) {
 	storage.Proxy = model.Proxy{WebProxy: true, WebdavPolicy: "native_proxy"}
 	d.Storage = storage
+	d.KeepaliveSettings = keepalive.DefaultConfig()
 }
 
 func (d *Emby) Config() driver.Config {
@@ -42,7 +44,10 @@ func (d *Emby) GetAddition() driver.Additional {
 	return &d.Addition
 }
 
-func (d *Emby) Init(ctx context.Context) error {
+func (d *Emby) Init(ctx context.Context) (initErr error) {
+	defer func() {
+		keepalive.Default.Attach(d.ID, d.MountPath, d.RootFolderID, d.KeepaliveSettings, d, initErr != nil)
+	}()
 	d.URL = strings.TrimRight(strings.TrimSpace(d.URL), "/")
 	if d.URL == "" {
 		return fmt.Errorf("url is required")
@@ -73,6 +78,7 @@ func (d *Emby) Init(ctx context.Context) error {
 }
 
 func (d *Emby) Drop(ctx context.Context) error {
+	keepalive.Default.Detach(d.ID)
 	return nil
 }
 

@@ -45,6 +45,7 @@ type embyMediaSource struct {
 	Container                  string            `json:"Container"`
 	Protocol                   string            `json:"Protocol"`
 	Path                       string            `json:"Path"`
+	Size                       int64             `json:"Size"`
 	Bitrate                    int               `json:"Bitrate"`
 	SupportsDirectPlay         bool              `json:"SupportsDirectPlay"`
 	SupportsDirectStream       bool              `json:"SupportsDirectStream"`
@@ -79,6 +80,7 @@ type embyUserData struct {
 	PlaybackPositionTicks int64  `json:"PlaybackPositionTicks"`
 	LastPlayedDate        string `json:"LastPlayedDate"`
 	Played                bool   `json:"Played"`
+	PlayCount             int    `json:"PlayCount"`
 }
 
 type embyPlaybackInfoResp struct {
